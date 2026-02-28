@@ -627,6 +627,7 @@ void Mod_LoadFaces (lump_t *l)
 	}
 
 	GL_EndBuildingLightmaps ();
+	GL_BuildWorldVBO (loadmodel);
 }
 
 
@@ -1043,6 +1044,8 @@ void Mod_LoadAliasModel (model_t *mod, void *buffer)
 	mod->maxs[0] = 32;
 	mod->maxs[1] = 32;
 	mod->maxs[2] = 32;
+
+	GL_BuildAliasVBOs (mod);
 }
 
 /*

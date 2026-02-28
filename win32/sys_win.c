@@ -476,7 +476,7 @@ void *Sys_GetGameAPI (void *parms)
 	char	*path;
 	char	cwd[MAX_OSPATH];
 #if defined _M_IX86
-	const char *gamename = "gamex86.dll";
+	const char *gamename = "game.dll";
 
 #ifdef NDEBUG
 	const char *debugdir = "release";
@@ -491,6 +491,15 @@ void *Sys_GetGameAPI (void *parms)
 	const char *debugdir = "releaseaxp";
 #else
 	const char *debugdir = "debugaxp";
+#endif
+
+#elif defined _M_X64
+	const char *gamename = "gamex86_64.dll";
+
+#ifdef NDEBUG
+	const char *debugdir = "release";
+#else
+	const char *debugdir = "debug";
 #endif
 
 #endif

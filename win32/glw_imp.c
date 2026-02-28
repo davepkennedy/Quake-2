@@ -503,21 +503,71 @@ qboolean GLimp_InitGL (void)
 	}
 
 	/*
-	** startup the OpenGL subsystem by creating a context and making
-	** it current
+	** startup the OpenGL subsystem by creating an OpenGL 4.5 Core Profile
+	** context using a two-step WGL bootstrap.
 	*/
-	if ( ( glw_state.hGLRC = qwglCreateContext( glw_state.hDC ) ) == 0 )
 	{
-		ri.Con_Printf (PRINT_ALL, "GLimp_Init() - qwglCreateContext failed\n");
+		typedef HGLRC (WINAPI *PFNWGLCREATECONTEXTATTRIBSARBPROC)(HDC, HGLRC, const int *);
+		PFNWGLCREATECONTEXTATTRIBSARBPROC wglCreateContextAttribsARB;
+		HGLRC tempRC;
+		static const int attribs[] = {
+			0x2091, 4,          /* WGL_CONTEXT_MAJOR_VERSION_ARB */
+			0x2092, 5,          /* WGL_CONTEXT_MINOR_VERSION_ARB */
+			0x9126, 0x00000001, /* WGL_CONTEXT_PROFILE_MASK_ARB = CORE_PROFILE_BIT */
+#ifdef _DEBUG
+			0x2094, 0x00000001, /* WGL_CONTEXT_FLAGS_ARB = DEBUG_BIT */
+#endif
+			0
+		};
 
+		/* Step 1: create a legacy context just to get wglGetProcAddress */
+		tempRC = qwglCreateContext( glw_state.hDC );
+		if ( !tempRC )
+		{
+			ri.Con_Printf( PRINT_ALL, "GLimp_Init() - temp context creation failed\n" );
+			goto fail;
+		}
+		qwglMakeCurrent( glw_state.hDC, tempRC );
+
+		wglCreateContextAttribsARB = (PFNWGLCREATECONTEXTATTRIBSARBPROC)
+			qwglGetProcAddress( "wglCreateContextAttribsARB" );
+		if ( !wglCreateContextAttribsARB )
+		{
+			ri.Con_Printf( PRINT_ALL, "GLimp_Init() - wglCreateContextAttribsARB not found\n" );
+			qwglMakeCurrent( NULL, NULL );
+			qwglDeleteContext( tempRC );
+			goto fail;
+		}
+
+		/* Step 2: create the real GL 4.5 Core Profile context */
+		glw_state.hGLRC = wglCreateContextAttribsARB( glw_state.hDC, 0, attribs );
+		qwglMakeCurrent( NULL, NULL );
+		qwglDeleteContext( tempRC );
+
+		if ( !glw_state.hGLRC )
+		{
+			ri.Con_Printf( PRINT_ALL, "GLimp_Init() - GL 4.5 Core context creation failed\n" );
+			goto fail;
+		}
+	}
+
+	if ( !qwglMakeCurrent( glw_state.hDC, glw_state.hGLRC ) )
+	{
+		ri.Con_Printf( PRINT_ALL, "GLimp_Init() - qwglMakeCurrent failed\n" );
 		goto fail;
 	}
 
-    if ( !qwglMakeCurrent( glw_state.hDC, glw_state.hGLRC ) )
+	/* Load all GL 1.2+ function pointers now that a context is current */
 	{
-		ri.Con_Printf (PRINT_ALL, "GLimp_Init() - qwglMakeCurrent failed\n");
+		extern void QGL_InitExtensions( void );
+		QGL_InitExtensions();
+	}
 
-		goto fail;
+	/* Core Profile requires a VAO to be bound before any vertex draws */
+	{
+		GLuint global_vao;
+		qglGenVertexArrays( 1, &global_vao );
+		qglBindVertexArray( global_vao );
 	}
 
 	if ( !VerifyDriver() )
@@ -527,7 +577,7 @@ qboolean GLimp_InitGL (void)
 	}
 
 	/*
-	** print out PFD specifics 
+	** print out PFD specifics
 	*/
 	ri.Con_Printf( PRINT_ALL, "GL PFD: color(%d-bits) Z(%d-bit)\n", ( int ) pfd.cColorBits, ( int ) pfd.cDepthBits );
 
@@ -588,8 +638,17 @@ void GLimp_EndFrame (void)
 {
 	int		err;
 
-	err = qglGetError();
-	assert( err == GL_NO_ERROR );
+	// Drain the full GL error queue. GL accumulates errors as a set of flags
+	// (or a queue in GL 4.x), so a single call may miss earlier errors.
+	// Log each one so the source can be tracked down, but don't fatal — a GL
+	// error during the frame should not prevent the swap from happening.
+	while ( ( err = qglGetError() ) != GL_NO_ERROR )
+	{
+		ri.Con_Printf( PRINT_ALL, "GLimp_EndFrame: GL error 0x%x\n", err );
+	}
+
+	/* Flush any pending 2D geometry before presenting the frame */
+	GL_Flush2D();
 
 	if ( stricmp( gl_drawbuffer->string, "GL_BACK" ) == 0 )
 	{

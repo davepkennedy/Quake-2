@@ -8,7 +8,7 @@ of the License, or (at your option) any later version.
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 See the GNU General Public License for more details.
 
@@ -17,12 +17,22 @@ along with this program; if not, write to the Free Software
 Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 */
-// GL_RSURF.C: surface-related refresh code
-#include <assert.h>
 
+/*
+** gl_rsurf.c - OpenGL 4.5 Core Profile BSP surface rendering
+**
+** All world/brush-model surfaces are drawn from the static world VBO
+** (built by GL_BuildWorldVBO in gl_vbo.c) using sh_world or sh_world_alpha.
+**
+** Lightmaps are stored in s_lm_tex[0..MAX_LIGHTMAPS-1]:
+**   slot 0:     dynamic lightmap atlas (patched at render time for dlights)
+**   slots 1..N: static lightmaps packed at map-load time
+*/
+
+#include <assert.h>
 #include "gl_local.h"
 
-static vec3_t	modelorg;		// relative to viewpoint
+static vec3_t	modelorg;		/* relative to viewpoint */
 
 msurface_t	*r_alpha_surfaces;
 
@@ -43,20 +53,15 @@ int		c_visible_textures;
 
 typedef struct
 {
-	int internal_format;
-	int	current_lightmap_texture;
-
-	msurface_t	*lightmap_surfaces[MAX_LIGHTMAPS];
-
-	int			allocated[BLOCK_WIDTH];
-
-	// the lightmap texture data needs to be kept in
-	// main memory so texsubimage can update properly
-	byte		lightmap_buffer[4*BLOCK_WIDTH*BLOCK_HEIGHT];
+	int				current_lightmap_texture;
+	int				allocated[BLOCK_WIDTH];
+	byte			lightmap_buffer[4*BLOCK_WIDTH*BLOCK_HEIGHT];
 } gllightmapstate_t;
 
 static gllightmapstate_t gl_lms;
 
+/* Actual GL texture objects for all lightmap slots */
+static GLuint s_lm_tex[MAX_LIGHTMAPS];
 
 static void		LM_InitBlock( void );
 static void		LM_UploadBlock( qboolean dynamic );
@@ -97,776 +102,244 @@ image_t *R_TextureAnimation (mtexinfo_t *tex)
 	return tex->image;
 }
 
-#if 0
 /*
-=================
-WaterWarpPolyVerts
+=============================================================
 
-Mangles the x and y coordinates in a copy of the poly
-so that any drawing routine can be water warped
-=================
+  Dynamic lightmap update
+
+=============================================================
 */
-glpoly_t *WaterWarpPolyVerts (glpoly_t *p)
-{
-	int		i;
-	float	*v, *nv;
-	static byte	buffer[1024];
-	glpoly_t *out;
-
-	out = (glpoly_t *)buffer;
-
-	out->numverts = p->numverts;
-	v = p->verts[0];
-	nv = out->verts[0];
-	for (i=0 ; i<p->numverts ; i++, v+= VERTEXSIZE, nv+=VERTEXSIZE)
-	{
-		nv[0] = v[0] + 4*sin(v[1]*0.05+r_newrefdef.time)*sin(v[2]*0.05+r_newrefdef.time);
-		nv[1] = v[1] + 4*sin(v[0]*0.05+r_newrefdef.time)*sin(v[2]*0.05+r_newrefdef.time);
-
-		nv[2] = v[2];
-		nv[3] = v[3];
-		nv[4] = v[4];
-		nv[5] = v[5];
-		nv[6] = v[6];
-	}
-
-	return out;
-}
 
 /*
-================
-DrawGLWaterPoly
-
-Warp the vertex coordinates
-================
-*/
-void DrawGLWaterPoly (glpoly_t *p)
-{
-	int		i;
-	float	*v;
-
-	p = WaterWarpPolyVerts (p);
-	qglBegin (GL_TRIANGLE_FAN);
-	v = p->verts[0];
-	for (i=0 ; i<p->numverts ; i++, v+= VERTEXSIZE)
-	{
-		qglTexCoord2f (v[3], v[4]);
-		qglVertex3fv (v);
-	}
-	qglEnd ();
-}
-void DrawGLWaterPolyLightmap (glpoly_t *p)
-{
-	int		i;
-	float	*v;
-
-	p = WaterWarpPolyVerts (p);
-	qglBegin (GL_TRIANGLE_FAN);
-	v = p->verts[0];
-	for (i=0 ; i<p->numverts ; i++, v+= VERTEXSIZE)
-	{
-		qglTexCoord2f (v[5], v[6]);
-		qglVertex3fv (v);
-	}
-	qglEnd ();
-}
-#endif
-
-/*
-================
-DrawGLPoly
-================
-*/
-void DrawGLPoly (glpoly_t *p)
-{
-	int		i;
-	float	*v;
-
-	qglBegin (GL_POLYGON);
-	v = p->verts[0];
-	for (i=0 ; i<p->numverts ; i++, v+= VERTEXSIZE)
-	{
-		qglTexCoord2f (v[3], v[4]);
-		qglVertex3fv (v);
-	}
-	qglEnd ();
-}
-
-//============
-//PGM
-/*
-================
-DrawGLFlowingPoly -- version of DrawGLPoly that handles scrolling texture
-================
-*/
-void DrawGLFlowingPoly (msurface_t *fa)
-{
-	int		i;
-	float	*v;
-	glpoly_t *p;
-	float	scroll;
-
-	p = fa->polys;
-
-	scroll = -64 * ( (r_newrefdef.time / 40.0) - (int)(r_newrefdef.time / 40.0) );
-	if(scroll == 0.0)
-		scroll = -64.0;
-
-	qglBegin (GL_POLYGON);
-	v = p->verts[0];
-	for (i=0 ; i<p->numverts ; i++, v+= VERTEXSIZE)
-	{
-		qglTexCoord2f ((v[3] + scroll), v[4]);
-		qglVertex3fv (v);
-	}
-	qglEnd ();
-}
-//PGM
-//============
-
-/*
-** R_DrawTriangleOutlines
-*/
-void R_DrawTriangleOutlines (void)
-{
-	int			i, j;
-	glpoly_t	*p;
-
-	if (!gl_showtris->value)
-		return;
-
-	qglDisable (GL_TEXTURE_2D);
-	qglDisable (GL_DEPTH_TEST);
-	qglColor4f (1,1,1,1);
-
-	for (i=0 ; i<MAX_LIGHTMAPS ; i++)
-	{
-		msurface_t *surf;
-
-		for ( surf = gl_lms.lightmap_surfaces[i]; surf != 0; surf = surf->lightmapchain )
-		{
-			p = surf->polys;
-			for ( ; p ; p=p->chain)
-			{
-				for (j=2 ; j<p->numverts ; j++ )
-				{
-					qglBegin (GL_LINE_STRIP);
-					qglVertex3fv (p->verts[0]);
-					qglVertex3fv (p->verts[j-1]);
-					qglVertex3fv (p->verts[j]);
-					qglVertex3fv (p->verts[0]);
-					qglEnd ();
-				}
-			}
-		}
-	}
-
-	qglEnable (GL_DEPTH_TEST);
-	qglEnable (GL_TEXTURE_2D);
-}
-
-/*
-** DrawGLPolyChain
-*/
-void DrawGLPolyChain( glpoly_t *p, float soffset, float toffset )
-{
-	if ( soffset == 0 && toffset == 0 )
-	{
-		for ( ; p != 0; p = p->chain )
-		{
-			float *v;
-			int j;
-
-			qglBegin (GL_POLYGON);
-			v = p->verts[0];
-			for (j=0 ; j<p->numverts ; j++, v+= VERTEXSIZE)
-			{
-				qglTexCoord2f (v[5], v[6] );
-				qglVertex3fv (v);
-			}
-			qglEnd ();
-		}
-	}
-	else
-	{
-		for ( ; p != 0; p = p->chain )
-		{
-			float *v;
-			int j;
-
-			qglBegin (GL_POLYGON);
-			v = p->verts[0];
-			for (j=0 ; j<p->numverts ; j++, v+= VERTEXSIZE)
-			{
-				qglTexCoord2f (v[5] - soffset, v[6] - toffset );
-				qglVertex3fv (v);
-			}
-			qglEnd ();
-		}
-	}
-}
-
-/*
-** R_BlendLightMaps
+** GL_UpdateDynamicLightmap
 **
-** This routine takes all the given light mapped surfaces in the world and
-** blends them into the framebuffer.
+** Checks if the surface needs a lightmap rebuild due to dynamic lights
+** or changed light styles.  If so, rebuilds the lightmap and patches
+** the appropriate texture.
+**
+** Returns the GL texture object ID to bind to texture unit 1.
 */
-void R_BlendLightmaps (void)
+static GLuint GL_UpdateDynamicLightmap (msurface_t *surf)
 {
-	int			i;
-	msurface_t	*surf, *newdrawsurf = 0;
-
-	// don't bother if we're set to fullbright
-	if (r_fullbright->value)
-		return;
-	if (!r_worldmodel->lightdata)
-		return;
-
-	// don't bother writing Z
-	qglDepthMask( 0 );
-
-	/*
-	** set the appropriate blending mode unless we're only looking at the
-	** lightmaps.
-	*/
-	if (!gl_lightmap->value)
-	{
-		qglEnable (GL_BLEND);
-
-		if ( gl_saturatelighting->value )
-		{
-			qglBlendFunc( GL_ONE, GL_ONE );
-		}
-		else
-		{
-			if ( gl_monolightmap->string[0] != '0' )
-			{
-				switch ( toupper( gl_monolightmap->string[0] ) )
-				{
-				case 'I':
-					qglBlendFunc (GL_ZERO, GL_SRC_COLOR );
-					break;
-				case 'L':
-					qglBlendFunc (GL_ZERO, GL_SRC_COLOR );
-					break;
-				case 'A':
-				default:
-					qglBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-					break;
-				}
-			}
-			else
-			{
-				qglBlendFunc (GL_ZERO, GL_SRC_COLOR );
-			}
-		}
-	}
-
-	if ( currentmodel == r_worldmodel )
-		c_visible_lightmaps = 0;
-
-	/*
-	** render static lightmaps first
-	*/
-	for ( i = 1; i < MAX_LIGHTMAPS; i++ )
-	{
-		if ( gl_lms.lightmap_surfaces[i] )
-		{
-			if (currentmodel == r_worldmodel)
-				c_visible_lightmaps++;
-			GL_Bind( gl_state.lightmap_textures + i);
-
-			for ( surf = gl_lms.lightmap_surfaces[i]; surf != 0; surf = surf->lightmapchain )
-			{
-				if ( surf->polys )
-					DrawGLPolyChain( surf->polys, 0, 0 );
-			}
-		}
-	}
-
-	/*
-	** render dynamic lightmaps
-	*/
-	if ( gl_dynamic->value )
-	{
-		LM_InitBlock();
-
-		GL_Bind( gl_state.lightmap_textures+0 );
-
-		if (currentmodel == r_worldmodel)
-			c_visible_lightmaps++;
-
-		newdrawsurf = gl_lms.lightmap_surfaces[0];
-
-		for ( surf = gl_lms.lightmap_surfaces[0]; surf != 0; surf = surf->lightmapchain )
-		{
-			int		smax, tmax;
-			byte	*base;
-
-			smax = (surf->extents[0]>>4)+1;
-			tmax = (surf->extents[1]>>4)+1;
-
-			if ( LM_AllocBlock( smax, tmax, &surf->dlight_s, &surf->dlight_t ) )
-			{
-				base = gl_lms.lightmap_buffer;
-				base += ( surf->dlight_t * BLOCK_WIDTH + surf->dlight_s ) * LIGHTMAP_BYTES;
-
-				R_BuildLightMap (surf, base, BLOCK_WIDTH*LIGHTMAP_BYTES);
-			}
-			else
-			{
-				msurface_t *drawsurf;
-
-				// upload what we have so far
-				LM_UploadBlock( true );
-
-				// draw all surfaces that use this lightmap
-				for ( drawsurf = newdrawsurf; drawsurf != surf; drawsurf = drawsurf->lightmapchain )
-				{
-					if ( drawsurf->polys )
-						DrawGLPolyChain( drawsurf->polys, 
-							              ( drawsurf->light_s - drawsurf->dlight_s ) * ( 1.0 / 128.0 ), 
-										( drawsurf->light_t - drawsurf->dlight_t ) * ( 1.0 / 128.0 ) );
-				}
-
-				newdrawsurf = drawsurf;
-
-				// clear the block
-				LM_InitBlock();
-
-				// try uploading the block now
-				if ( !LM_AllocBlock( smax, tmax, &surf->dlight_s, &surf->dlight_t ) )
-				{
-					ri.Sys_Error( ERR_FATAL, "Consecutive calls to LM_AllocBlock(%d,%d) failed (dynamic)\n", smax, tmax );
-				}
-
-				base = gl_lms.lightmap_buffer;
-				base += ( surf->dlight_t * BLOCK_WIDTH + surf->dlight_s ) * LIGHTMAP_BYTES;
-
-				R_BuildLightMap (surf, base, BLOCK_WIDTH*LIGHTMAP_BYTES);
-			}
-		}
-
-		/*
-		** draw remainder of dynamic lightmaps that haven't been uploaded yet
-		*/
-		if ( newdrawsurf )
-			LM_UploadBlock( true );
-
-		for ( surf = newdrawsurf; surf != 0; surf = surf->lightmapchain )
-		{
-			if ( surf->polys )
-				DrawGLPolyChain( surf->polys, ( surf->light_s - surf->dlight_s ) * ( 1.0 / 128.0 ), ( surf->light_t - surf->dlight_t ) * ( 1.0 / 128.0 ) );
-		}
-	}
-
-	/*
-	** restore state
-	*/
-	qglDisable (GL_BLEND);
-	qglBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-	qglDepthMask( 1 );
-}
-
-/*
-================
-R_RenderBrushPoly
-================
-*/
-void R_RenderBrushPoly (msurface_t *fa)
-{
-	int			maps;
-	image_t		*image;
+	int      map;
+	int      lmslot = surf->lightmaptexturenum;
 	qboolean is_dynamic = false;
 
-	c_brush_polys++;
-
-	image = R_TextureAnimation (fa->texinfo);
-
-	if (fa->flags & SURF_DRAWTURB)
-	{	
-		GL_Bind( image->texnum );
-
-		// warp texture, no lightmaps
-		GL_TexEnv( GL_MODULATE );
-		qglColor4f( gl_state.inverse_intensity, 
-			        gl_state.inverse_intensity,
-					gl_state.inverse_intensity,
-					1.0F );
-		EmitWaterPolys (fa);
-		GL_TexEnv( GL_REPLACE );
-
-		return;
-	}
-	else
+	for (map = 0; map < MAXLIGHTMAPS && surf->styles[map] != 255; map++)
 	{
-		GL_Bind( image->texnum );
-
-		GL_TexEnv( GL_REPLACE );
-	}
-
-//======
-//PGM
-	if(fa->texinfo->flags & SURF_FLOWING)
-		DrawGLFlowingPoly (fa);
-	else
-		DrawGLPoly (fa->polys);
-//PGM
-//======
-
-	/*
-	** check for lightmap modification
-	*/
-	for ( maps = 0; maps < MAXLIGHTMAPS && fa->styles[maps] != 255; maps++ )
-	{
-		if ( r_newrefdef.lightstyles[fa->styles[maps]].white != fa->cached_light[maps] )
+		if (r_newrefdef.lightstyles[surf->styles[map]].white != surf->cached_light[map])
 			goto dynamic;
 	}
 
-	// dynamic this frame or dynamic previously
-	if ( ( fa->dlightframe == r_framecount ) )
+	if (surf->dlightframe == r_framecount)
 	{
 dynamic:
-		if ( gl_dynamic->value )
+		if (gl_dynamic->value)
 		{
-			if (!( fa->texinfo->flags & (SURF_SKY|SURF_TRANS33|SURF_TRANS66|SURF_WARP ) ) )
+			if (!(surf->texinfo->flags & (SURF_SKY|SURF_TRANS33|SURF_TRANS66|SURF_WARP)))
 			{
 				is_dynamic = true;
 			}
 		}
 	}
 
-	if ( is_dynamic )
+	if (is_dynamic)
 	{
-		if ( ( fa->styles[maps] >= 32 || fa->styles[maps] == 0 ) && ( fa->dlightframe != r_framecount ) )
+		unsigned temp[128*128];
+		int      smax, tmax;
+
+		smax = (surf->extents[0]>>4)+1;
+		tmax = (surf->extents[1]>>4)+1;
+
+		R_BuildLightMap (surf, (void *)temp, smax*4);
+
+		if ((surf->styles[map] >= 32 || surf->styles[map] == 0)
+				&& (surf->dlightframe != r_framecount))
 		{
-			unsigned	temp[34*34];
-			int			smax, tmax;
-
-			smax = (fa->extents[0]>>4)+1;
-			tmax = (fa->extents[1]>>4)+1;
-
-			R_BuildLightMap( fa, (void *)temp, smax*4 );
-			R_SetCacheState( fa );
-
-			GL_Bind( gl_state.lightmap_textures + fa->lightmaptexturenum );
-
-			qglTexSubImage2D( GL_TEXTURE_2D, 0,
-							  fa->light_s, fa->light_t, 
-							  smax, tmax, 
-							  GL_LIGHTMAP_FORMAT, 
-							  GL_UNSIGNED_BYTE, temp );
-
-			fa->lightmapchain = gl_lms.lightmap_surfaces[fa->lightmaptexturenum];
-			gl_lms.lightmap_surfaces[fa->lightmaptexturenum] = fa;
+			/* Bake the change into the static lightmap texture */
+			R_SetCacheState (surf);
+			glTextureSubImage2D (s_lm_tex[surf->lightmaptexturenum], 0,
+			                     surf->light_s, surf->light_t,
+			                     smax, tmax,
+			                     GL_LIGHTMAP_FORMAT, GL_UNSIGNED_BYTE, temp);
+			lmslot = surf->lightmaptexturenum;
 		}
 		else
 		{
-			fa->lightmapchain = gl_lms.lightmap_surfaces[0];
-			gl_lms.lightmap_surfaces[0] = fa;
+			/* Use the dynamic slot (0) for this frame */
+			glTextureSubImage2D (s_lm_tex[0], 0,
+			                     surf->light_s, surf->light_t,
+			                     smax, tmax,
+			                     GL_LIGHTMAP_FORMAT, GL_UNSIGNED_BYTE, temp);
+			lmslot = 0;
 		}
 	}
-	else
+
+	return s_lm_tex[lmslot];
+}
+
+/*
+=============================================================
+
+  GL_RenderSurface — opaque world/brush geometry
+
+=============================================================
+*/
+
+/*
+** GL_RenderSurface
+**
+** Renders one opaque BSP surface from the world VBO.
+** Caller must: bind gl_world_vao, activate sh_world, set u_model.
+*/
+static int s_surf_error_reported = 0;
+static int s_surf_call_count     = 0; /* total calls to GL_RenderSurface */
+static int s_world_diag_done     = 0; /* one-shot traversal diagnostic flag */
+
+static void GL_RenderSurface (msurface_t *surf)
+{
+	image_t *image;
+	GLuint   lm_tex;
+	float    scroll = 0.0f;
+
+	s_surf_call_count++;
+
+	if (surf->vbo_vertex_count == 0)
+		return;
+
+	c_brush_polys++;
+
+	image  = R_TextureAnimation (surf->texinfo);
+	lm_tex = GL_UpdateDynamicLightmap (surf);
+
+	if (surf->texinfo->flags & SURF_FLOWING)
 	{
-		fa->lightmapchain = gl_lms.lightmap_surfaces[fa->lightmaptexturenum];
-		gl_lms.lightmap_surfaces[fa->lightmaptexturenum] = fa;
+		scroll = -64.0f * ((r_newrefdef.time / 40.0f)
+		                  - (int)(r_newrefdef.time / 40.0f));
+		if (scroll == 0.0f) scroll = -64.0f;
+	}
+
+	glBindTextureUnit (0, (GLuint)image->texnum);
+	glBindTextureUnit (1, lm_tex);
+
+	if (sh_world.u_scroll >= 0)
+		glUniform1f (sh_world.u_scroll, scroll);
+
+	glDrawArrays (GL_TRIANGLES, surf->vbo_first_vertex, surf->vbo_vertex_count);
+
+	/* One-shot GL error report to help diagnose world rendering issues */
+	if (!s_surf_error_reported)
+	{
+		GLenum err = glGetError();
+		if (err != GL_NO_ERROR)
+		{
+			ri.Con_Printf (PRINT_ALL,
+			    "GL_RenderSurface: first error 0x%x after draw "
+			    "(vao=%u tex=%d lm=%u first=%d count=%d)\n",
+			    err, gl_world_vao, image->texnum, lm_tex,
+			    surf->vbo_first_vertex, surf->vbo_vertex_count);
+			s_surf_error_reported = 1;
+		}
+		else
+		{
+			ri.Con_Printf (PRINT_ALL,
+			    "GL_RenderSurface: first surface OK "
+			    "(vao=%u tex=%d lm=%u first=%d count=%d)\n",
+			    gl_world_vao, image->texnum, lm_tex,
+			    surf->vbo_first_vertex, surf->vbo_vertex_count);
+			s_surf_error_reported = 1;
+		}
 	}
 }
 
+/*
+=============================================================
+
+  Alpha / water surfaces
+
+=============================================================
+*/
+
+/*
+** GL_RenderAlphaSurface
+**
+** Renders one alpha or water surface from the world VBO.
+** Caller must: bind gl_world_vao, activate sh_world_alpha, set u_model.
+*/
+static void GL_RenderAlphaSurface (msurface_t *surf)
+{
+	image_t *image;
+	float    alpha  = 1.0f;
+	float    warp   = 0.0f;
+	float    scroll = 0.0f;
+
+	if (surf->vbo_vertex_count == 0)
+		return;
+
+	c_brush_polys++;
+
+	image = surf->texinfo->image;	/* no frame animation on alpha surfs */
+
+	if (surf->texinfo->flags & SURF_TRANS33)
+		alpha = 0.33f;
+	else if (surf->texinfo->flags & SURF_TRANS66)
+		alpha = 0.66f;
+
+	if (surf->flags & SURF_DRAWTURB)
+		warp = 1.0f;
+
+	if (surf->texinfo->flags & SURF_FLOWING)
+	{
+		scroll = -64.0f * ((r_newrefdef.time / 40.0f)
+		                  - (int)(r_newrefdef.time / 40.0f));
+		if (scroll == 0.0f) scroll = -64.0f;
+	}
+
+	glBindTextureUnit (0, (GLuint)image->texnum);
+
+	if (sh_world_alpha.u_warp   >= 0) glUniform1f (sh_world_alpha.u_warp,   warp);
+	if (sh_world_alpha.u_alpha  >= 0) glUniform1f (sh_world_alpha.u_alpha,  alpha);
+	if (sh_world_alpha.u_scroll >= 0) glUniform1f (sh_world_alpha.u_scroll, scroll);
+
+	glDrawArrays (GL_TRIANGLES, surf->vbo_first_vertex, surf->vbo_vertex_count);
+}
 
 /*
 ================
 R_DrawAlphaSurfaces
 
 Draw water surfaces and windows.
-The BSP tree is waled front to back, so unwinding the chain
+The BSP tree is walked front to back, so unwinding the chain
 of alpha_surfaces will draw back to front, giving proper ordering.
 ================
 */
 void R_DrawAlphaSurfaces (void)
 {
 	msurface_t	*s;
-	float		intens;
+	mat4_t		identity;
+	GLint		loc;
 
-	//
-	// go back to the world matrix
-	//
-    qglLoadMatrixf (r_world_matrix);
+	if (!r_alpha_surfaces)
+		return;
 
-	qglEnable (GL_BLEND);
-	GL_TexEnv( GL_MODULATE );
+	/* Alpha surfaces are in world space — use identity model matrix */
+	Mat4_Identity (identity);
+	GL_UseShader (&sh_world_alpha);
+	loc = glGetUniformLocation (sh_world_alpha.prog, "u_model");
+	if (loc >= 0)
+		glUniformMatrix4fv (loc, 1, GL_FALSE, identity);
 
-	// the textures are prescaled up for a better lighting range,
-	// so scale it back down
-	intens = gl_state.inverse_intensity;
+	glBindVertexArray (gl_world_vao);
+	glEnable (GL_BLEND);
+	glDepthMask (GL_FALSE);
 
-	for (s=r_alpha_surfaces ; s ; s=s->texturechain)
-	{
-		GL_Bind(s->texinfo->image->texnum);
-		c_brush_polys++;
-		if (s->texinfo->flags & SURF_TRANS33)
-			qglColor4f (intens,intens,intens,0.33);
-		else if (s->texinfo->flags & SURF_TRANS66)
-			qglColor4f (intens,intens,intens,0.66);
-		else
-			qglColor4f (intens,intens,intens,1);
-		if (s->flags & SURF_DRAWTURB)
-			EmitWaterPolys (s);
-		else
-			DrawGLPoly (s->polys);
-	}
+	for (s = r_alpha_surfaces; s; s = s->texturechain)
+		GL_RenderAlphaSurface (s);
 
-	GL_TexEnv( GL_REPLACE );
-	qglColor4f (1,1,1,1);
-	qglDisable (GL_BLEND);
+	glDepthMask (GL_TRUE);
+	glDisable (GL_BLEND);
 
 	r_alpha_surfaces = NULL;
-}
-
-/*
-================
-DrawTextureChains
-================
-*/
-void DrawTextureChains (void)
-{
-	int		i;
-	msurface_t	*s;
-	image_t		*image;
-
-	c_visible_textures = 0;
-
-//	GL_TexEnv( GL_REPLACE );
-
-	if ( !qglSelectTextureSGIS )
-	{
-		for ( i = 0, image=gltextures ; i<numgltextures ; i++,image++)
-		{
-			if (!image->registration_sequence)
-				continue;
-			s = image->texturechain;
-			if (!s)
-				continue;
-			c_visible_textures++;
-
-			for ( ; s ; s=s->texturechain)
-				R_RenderBrushPoly (s);
-
-			image->texturechain = NULL;
-		}
-	}
-	else
-	{
-		for ( i = 0, image=gltextures ; i<numgltextures ; i++,image++)
-		{
-			if (!image->registration_sequence)
-				continue;
-			if (!image->texturechain)
-				continue;
-			c_visible_textures++;
-
-			for ( s = image->texturechain; s ; s=s->texturechain)
-			{
-				if ( !( s->flags & SURF_DRAWTURB ) )
-					R_RenderBrushPoly (s);
-			}
-		}
-
-		GL_EnableMultitexture( false );
-		for ( i = 0, image=gltextures ; i<numgltextures ; i++,image++)
-		{
-			if (!image->registration_sequence)
-				continue;
-			s = image->texturechain;
-			if (!s)
-				continue;
-
-			for ( ; s ; s=s->texturechain)
-			{
-				if ( s->flags & SURF_DRAWTURB )
-					R_RenderBrushPoly (s);
-			}
-
-			image->texturechain = NULL;
-		}
-//		GL_EnableMultitexture( true );
-	}
-
-	GL_TexEnv( GL_REPLACE );
-}
-
-
-static void GL_RenderLightmappedPoly( msurface_t *surf )
-{
-	int		i, nv = surf->polys->numverts;
-	int		map;
-	float	*v;
-	image_t *image = R_TextureAnimation( surf->texinfo );
-	qboolean is_dynamic = false;
-	unsigned lmtex = surf->lightmaptexturenum;
-	glpoly_t *p;
-
-	for ( map = 0; map < MAXLIGHTMAPS && surf->styles[map] != 255; map++ )
-	{
-		if ( r_newrefdef.lightstyles[surf->styles[map]].white != surf->cached_light[map] )
-			goto dynamic;
-	}
-
-	// dynamic this frame or dynamic previously
-	if ( ( surf->dlightframe == r_framecount ) )
-	{
-dynamic:
-		if ( gl_dynamic->value )
-		{
-			if ( !(surf->texinfo->flags & (SURF_SKY|SURF_TRANS33|SURF_TRANS66|SURF_WARP ) ) )
-			{
-				is_dynamic = true;
-			}
-		}
-	}
-
-	if ( is_dynamic )
-	{
-		unsigned	temp[128*128];
-		int			smax, tmax;
-
-		if ( ( surf->styles[map] >= 32 || surf->styles[map] == 0 ) && ( surf->dlightframe != r_framecount ) )
-		{
-			smax = (surf->extents[0]>>4)+1;
-			tmax = (surf->extents[1]>>4)+1;
-
-			R_BuildLightMap( surf, (void *)temp, smax*4 );
-			R_SetCacheState( surf );
-
-			GL_MBind( GL_TEXTURE1_SGIS, gl_state.lightmap_textures + surf->lightmaptexturenum );
-
-			lmtex = surf->lightmaptexturenum;
-
-			qglTexSubImage2D( GL_TEXTURE_2D, 0,
-							  surf->light_s, surf->light_t, 
-							  smax, tmax, 
-							  GL_LIGHTMAP_FORMAT, 
-							  GL_UNSIGNED_BYTE, temp );
-
-		}
-		else
-		{
-			smax = (surf->extents[0]>>4)+1;
-			tmax = (surf->extents[1]>>4)+1;
-
-			R_BuildLightMap( surf, (void *)temp, smax*4 );
-
-			GL_MBind( GL_TEXTURE1_SGIS, gl_state.lightmap_textures + 0 );
-
-			lmtex = 0;
-
-			qglTexSubImage2D( GL_TEXTURE_2D, 0,
-							  surf->light_s, surf->light_t, 
-							  smax, tmax, 
-							  GL_LIGHTMAP_FORMAT, 
-							  GL_UNSIGNED_BYTE, temp );
-
-		}
-
-		c_brush_polys++;
-
-		GL_MBind( GL_TEXTURE0_SGIS, image->texnum );
-		GL_MBind( GL_TEXTURE1_SGIS, gl_state.lightmap_textures + lmtex );
-
-//==========
-//PGM
-		if (surf->texinfo->flags & SURF_FLOWING)
-		{
-			float scroll;
-		
-			scroll = -64 * ( (r_newrefdef.time / 40.0) - (int)(r_newrefdef.time / 40.0) );
-			if(scroll == 0.0)
-				scroll = -64.0;
-
-			for ( p = surf->polys; p; p = p->chain )
-			{
-				v = p->verts[0];
-				qglBegin (GL_POLYGON);
-				for (i=0 ; i< nv; i++, v+= VERTEXSIZE)
-				{
-					qglMTexCoord2fSGIS( GL_TEXTURE0_SGIS, (v[3]+scroll), v[4]);
-					qglMTexCoord2fSGIS( GL_TEXTURE1_SGIS, v[5], v[6]);
-					qglVertex3fv (v);
-				}
-				qglEnd ();
-			}
-		}
-		else
-		{
-			for ( p = surf->polys; p; p = p->chain )
-			{
-				v = p->verts[0];
-				qglBegin (GL_POLYGON);
-				for (i=0 ; i< nv; i++, v+= VERTEXSIZE)
-				{
-					qglMTexCoord2fSGIS( GL_TEXTURE0_SGIS, v[3], v[4]);
-					qglMTexCoord2fSGIS( GL_TEXTURE1_SGIS, v[5], v[6]);
-					qglVertex3fv (v);
-				}
-				qglEnd ();
-			}
-		}
-//PGM
-//==========
-	}
-	else
-	{
-		c_brush_polys++;
-
-		GL_MBind( GL_TEXTURE0_SGIS, image->texnum );
-		GL_MBind( GL_TEXTURE1_SGIS, gl_state.lightmap_textures + lmtex );
-
-//==========
-//PGM
-		if (surf->texinfo->flags & SURF_FLOWING)
-		{
-			float scroll;
-		
-			scroll = -64 * ( (r_newrefdef.time / 40.0) - (int)(r_newrefdef.time / 40.0) );
-			if(scroll == 0.0)
-				scroll = -64.0;
-
-			for ( p = surf->polys; p; p = p->chain )
-			{
-				v = p->verts[0];
-				qglBegin (GL_POLYGON);
-				for (i=0 ; i< nv; i++, v+= VERTEXSIZE)
-				{
-					qglMTexCoord2fSGIS( GL_TEXTURE0_SGIS, (v[3]+scroll), v[4]);
-					qglMTexCoord2fSGIS( GL_TEXTURE1_SGIS, v[5], v[6]);
-					qglVertex3fv (v);
-				}
-				qglEnd ();
-			}
-		}
-		else
-		{
-//PGM
-//==========
-			for ( p = surf->polys; p; p = p->chain )
-			{
-				v = p->verts[0];
-				qglBegin (GL_POLYGON);
-				for (i=0 ; i< nv; i++, v+= VERTEXSIZE)
-				{
-					qglMTexCoord2fSGIS( GL_TEXTURE0_SGIS, v[3], v[4]);
-					qglMTexCoord2fSGIS( GL_TEXTURE1_SGIS, v[5], v[6]);
-					qglVertex3fv (v);
-				}
-				qglEnd ();
-			}
-//==========
-//PGM
-		}
-//PGM
-//==========
-	}
 }
 
 /*
@@ -881,68 +354,56 @@ void R_DrawInlineBModel (void)
 	float		dot;
 	msurface_t	*psurf;
 	dlight_t	*lt;
+	qboolean	is_translucent;
 
-	// calculate dynamic lighting for bmodel
-	if ( !gl_flashblend->value )
+	/* Calculate dynamic lighting for bmodel */
+	if (!gl_flashblend->value)
 	{
 		lt = r_newrefdef.dlights;
-		for (k=0 ; k<r_newrefdef.num_dlights ; k++, lt++)
-		{
+		for (k = 0; k < r_newrefdef.num_dlights; k++, lt++)
 			R_MarkLights (lt, 1<<k, currentmodel->nodes + currentmodel->firstnode);
-		}
 	}
 
 	psurf = &currentmodel->surfaces[currentmodel->firstmodelsurface];
+	is_translucent = (currententity->flags & RF_TRANSLUCENT) != 0;
 
-	if ( currententity->flags & RF_TRANSLUCENT )
+	if (is_translucent)
 	{
-		qglEnable (GL_BLEND);
-		qglColor4f (1,1,1,0.25);
-		GL_TexEnv( GL_MODULATE );
+		glEnable (GL_BLEND);
+		glDepthMask (GL_FALSE);
 	}
 
-	//
-	// draw texture
-	//
-	for (i=0 ; i<currentmodel->nummodelsurfaces ; i++, psurf++)
-	{
-	// find which side of the node we are on
-		pplane = psurf->plane;
+	glBindVertexArray (gl_world_vao);
 
+	for (i = 0; i < currentmodel->nummodelsurfaces; i++, psurf++)
+	{
+		pplane = psurf->plane;
 		dot = DotProduct (modelorg, pplane->normal) - pplane->dist;
 
-	// draw the polygon
 		if (((psurf->flags & SURF_PLANEBACK) && (dot < -BACKFACE_EPSILON)) ||
-			(!(psurf->flags & SURF_PLANEBACK) && (dot > BACKFACE_EPSILON)))
+		    (!(psurf->flags & SURF_PLANEBACK) && (dot > BACKFACE_EPSILON)))
 		{
-			if (psurf->texinfo->flags & (SURF_TRANS33|SURF_TRANS66) )
-			{	// add to the translucent chain
+			if (psurf->texinfo->flags & SURF_SKY)
+			{
+				R_AddSkySurface (psurf);
+			}
+			else if ((psurf->texinfo->flags & (SURF_TRANS33|SURF_TRANS66)) ||
+			         (psurf->flags & SURF_DRAWTURB))
+			{
 				psurf->texturechain = r_alpha_surfaces;
 				r_alpha_surfaces = psurf;
 			}
-			else if ( qglMTexCoord2fSGIS && !( psurf->flags & SURF_DRAWTURB ) )
-			{
-				GL_RenderLightmappedPoly( psurf );
-			}
 			else
 			{
-				GL_EnableMultitexture( false );
-				R_RenderBrushPoly( psurf );
-				GL_EnableMultitexture( true );
+				GL_RenderSurface (psurf);
 			}
 		}
 	}
 
-	if ( !(currententity->flags & RF_TRANSLUCENT) )
+	if (is_translucent)
 	{
-		if ( !qglMTexCoord2fSGIS )
-			R_BlendLightmaps ();
-	}
-	else
-	{
-		qglDisable (GL_BLEND);
-		qglColor4f (1,1,1,1);
-		GL_TexEnv( GL_REPLACE );
+		glDepthMask (GL_TRUE);
+		glDisable (GL_BLEND);
 	}
 }
 
@@ -961,12 +422,11 @@ void R_DrawBrushModel (entity_t *e)
 		return;
 
 	currententity = e;
-	gl_state.currenttextures[0] = gl_state.currenttextures[1] = -1;
 
 	if (e->angles[0] || e->angles[1] || e->angles[2])
 	{
 		rotated = true;
-		for (i=0 ; i<3 ; i++)
+		for (i = 0; i < 3; i++)
 		{
 			mins[i] = e->origin[i] - currentmodel->radius;
 			maxs[i] = e->origin[i] + currentmodel->radius;
@@ -982,39 +442,28 @@ void R_DrawBrushModel (entity_t *e)
 	if (R_CullBox (mins, maxs))
 		return;
 
-	qglColor3f (1,1,1);
-	memset (gl_lms.lightmap_surfaces, 0, sizeof(gl_lms.lightmap_surfaces));
-
 	VectorSubtract (r_newrefdef.vieworg, e->origin, modelorg);
 	if (rotated)
 	{
-		vec3_t	temp;
-		vec3_t	forward, right, up;
-
+		vec3_t	temp, forward, right, up;
 		VectorCopy (modelorg, temp);
 		AngleVectors (e->angles, forward, right, up);
-		modelorg[0] = DotProduct (temp, forward);
+		modelorg[0] =  DotProduct (temp, forward);
 		modelorg[1] = -DotProduct (temp, right);
-		modelorg[2] = DotProduct (temp, up);
+		modelorg[2] =  DotProduct (temp, up);
 	}
 
-    qglPushMatrix ();
-e->angles[0] = -e->angles[0];	// stupid quake bug
-e->angles[2] = -e->angles[2];	// stupid quake bug
-	R_RotateForEntity (e);
-e->angles[0] = -e->angles[0];	// stupid quake bug
-e->angles[2] = -e->angles[2];	// stupid quake bug
+	/* Quake bug compatibility: negate pitch/roll before R_RotateForEntity */
+	e->angles[0] = -e->angles[0];
+	e->angles[2] = -e->angles[2];
 
-	GL_EnableMultitexture( true );
-	GL_SelectTexture( GL_TEXTURE0_SGIS );
-	GL_TexEnv( GL_REPLACE );
-	GL_SelectTexture( GL_TEXTURE1_SGIS );
-	GL_TexEnv( GL_MODULATE );
+	GL_UseShader (&sh_world);
+	R_RotateForEntity (e);
+
+	e->angles[0] = -e->angles[0];
+	e->angles[2] = -e->angles[2];
 
 	R_DrawInlineBModel ();
-	GL_EnableMultitexture( false );
-
-	qglPopMatrix ();
 }
 
 /*
@@ -1037,154 +486,80 @@ void R_RecursiveWorldNode (mnode_t *node)
 	msurface_t	*surf, **mark;
 	mleaf_t		*pleaf;
 	float		dot;
-	image_t		*image;
 
 	if (node->contents == CONTENTS_SOLID)
-		return;		// solid
+		return;
 
 	if (node->visframe != r_visframecount)
 		return;
+
 	if (R_CullBox (node->minmaxs, node->minmaxs+3))
 		return;
-	
-// if a leaf node, draw stuff
+
+	/* Leaf node: mark visible surfaces */
 	if (node->contents != -1)
 	{
 		pleaf = (mleaf_t *)node;
 
-		// check for door connected areas
 		if (r_newrefdef.areabits)
 		{
-			if (! (r_newrefdef.areabits[pleaf->area>>3] & (1<<(pleaf->area&7)) ) )
-				return;		// not visible
+			if (!(r_newrefdef.areabits[pleaf->area>>3] & (1<<(pleaf->area&7))))
+				return;
 		}
 
 		mark = pleaf->firstmarksurface;
-		c = pleaf->nummarksurfaces;
+		c    = pleaf->nummarksurfaces;
 
-		if (c)
+		while (c--)
 		{
-			do
-			{
-				(*mark)->visframe = r_framecount;
-				mark++;
-			} while (--c);
+			(*mark)->visframe = r_framecount;
+			mark++;
 		}
-
 		return;
 	}
 
-// node is just a decision point, so go down the apropriate sides
-
-// find which side of the node we are on
+	/* Decision node */
 	plane = node->plane;
 
 	switch (plane->type)
 	{
-	case PLANE_X:
-		dot = modelorg[0] - plane->dist;
-		break;
-	case PLANE_Y:
-		dot = modelorg[1] - plane->dist;
-		break;
-	case PLANE_Z:
-		dot = modelorg[2] - plane->dist;
-		break;
-	default:
-		dot = DotProduct (modelorg, plane->normal) - plane->dist;
-		break;
+	case PLANE_X: dot = modelorg[0] - plane->dist; break;
+	case PLANE_Y: dot = modelorg[1] - plane->dist; break;
+	case PLANE_Z: dot = modelorg[2] - plane->dist; break;
+	default:      dot = DotProduct (modelorg, plane->normal) - plane->dist; break;
 	}
 
-	if (dot >= 0)
-	{
-		side = 0;
-		sidebit = 0;
-	}
-	else
-	{
-		side = 1;
-		sidebit = SURF_PLANEBACK;
-	}
+	side    = (dot >= 0) ? 0 : 1;
+	sidebit = (dot >= 0) ? 0 : SURF_PLANEBACK;
 
-// recurse down the children, front side first
 	R_RecursiveWorldNode (node->children[side]);
 
-	// draw stuff
-	for ( c = node->numsurfaces, surf = r_worldmodel->surfaces + node->firstsurface; c ; c--, surf++)
+	for (c = node->numsurfaces, surf = r_worldmodel->surfaces + node->firstsurface;
+	     c; c--, surf++)
 	{
 		if (surf->visframe != r_framecount)
 			continue;
-
-		if ( (surf->flags & SURF_PLANEBACK) != sidebit )
-			continue;		// wrong side
+		if ((surf->flags & SURF_PLANEBACK) != sidebit)
+			continue;
 
 		if (surf->texinfo->flags & SURF_SKY)
-		{	// just adds to visible sky bounds
+		{
 			R_AddSkySurface (surf);
 		}
-		else if (surf->texinfo->flags & (SURF_TRANS33|SURF_TRANS66))
-		{	// add to the translucent chain
+		else if ((surf->texinfo->flags & (SURF_TRANS33|SURF_TRANS66)) ||
+		         (surf->flags & SURF_DRAWTURB))
+		{
 			surf->texturechain = r_alpha_surfaces;
 			r_alpha_surfaces = surf;
 		}
 		else
 		{
-			if ( qglMTexCoord2fSGIS && !( surf->flags & SURF_DRAWTURB ) )
-			{
-				GL_RenderLightmappedPoly( surf );
-			}
-			else
-			{
-				// the polygon is visible, so add it to the texture
-				// sorted chain
-				// FIXME: this is a hack for animation
-				image = R_TextureAnimation (surf->texinfo);
-				surf->texturechain = image->texturechain;
-				image->texturechain = surf;
-			}
+			GL_RenderSurface (surf);
 		}
 	}
 
-	// recurse down the back side
 	R_RecursiveWorldNode (node->children[!side]);
-/*
-	for ( ; c ; c--, surf++)
-	{
-		if (surf->visframe != r_framecount)
-			continue;
-
-		if ( (surf->flags & SURF_PLANEBACK) != sidebit )
-			continue;		// wrong side
-
-		if (surf->texinfo->flags & SURF_SKY)
-		{	// just adds to visible sky bounds
-			R_AddSkySurface (surf);
-		}
-		else if (surf->texinfo->flags & (SURF_TRANS33|SURF_TRANS66))
-		{	// add to the translucent chain
-//			surf->texturechain = alpha_surfaces;
-//			alpha_surfaces = surf;
-		}
-		else
-		{
-			if ( qglMTexCoord2fSGIS && !( surf->flags & SURF_DRAWTURB ) )
-			{
-				GL_RenderLightmappedPoly( surf );
-			}
-			else
-			{
-				// the polygon is visible, so add it to the texture
-				// sorted chain
-				// FIXME: this is a hack for animation
-				image = R_TextureAnimation (surf->texinfo);
-				surf->texturechain = image->texturechain;
-				image->texturechain = surf;
-			}
-		}
-	}
-*/
 }
-
 
 /*
 =============
@@ -1194,60 +569,49 @@ R_DrawWorld
 void R_DrawWorld (void)
 {
 	entity_t	ent;
+	mat4_t		identity;
+	GLint		loc;
 
 	if (!r_drawworld->value)
 		return;
 
-	if ( r_newrefdef.rdflags & RDF_NOWORLDMODEL )
+	if (r_newrefdef.rdflags & RDF_NOWORLDMODEL)
 		return;
 
 	currentmodel = r_worldmodel;
 
 	VectorCopy (r_newrefdef.vieworg, modelorg);
 
-	// auto cycle the world frame for texture animation
+	/* Auto-cycle world frame for texture animation */
 	memset (&ent, 0, sizeof(ent));
 	ent.frame = (int)(r_newrefdef.time*2);
 	currententity = &ent;
 
-	gl_state.currenttextures[0] = gl_state.currenttextures[1] = -1;
-
-	qglColor3f (1,1,1);
-	memset (gl_lms.lightmap_surfaces, 0, sizeof(gl_lms.lightmap_surfaces));
 	R_ClearSkyBox ();
 
-	if ( qglMTexCoord2fSGIS )
+	/* Bind world shader with identity model matrix */
+	if (!gl_world_vao)
 	{
-		GL_EnableMultitexture( true );
-
-		GL_SelectTexture( GL_TEXTURE0_SGIS );
-		GL_TexEnv( GL_REPLACE );
-		GL_SelectTexture( GL_TEXTURE1_SGIS );
-
-		if ( gl_lightmap->value )
-			GL_TexEnv( GL_REPLACE );
-		else 
-			GL_TexEnv( GL_MODULATE );
-
-		R_RecursiveWorldNode (r_worldmodel->nodes);
-
-		GL_EnableMultitexture( false );
+		ri.Con_Printf (PRINT_ALL, "R_DrawWorld: gl_world_vao is 0, world VBO not built!\n");
+		return;
 	}
-	else
+	if (!sh_world.prog)
 	{
-		R_RecursiveWorldNode (r_worldmodel->nodes);
+		ri.Con_Printf (PRINT_ALL, "R_DrawWorld: sh_world.prog is 0, world shader not compiled!\n");
+		return;
 	}
 
-	/*
-	** theoretically nothing should happen in the next two functions
-	** if multitexture is enabled
-	*/
-	DrawTextureChains ();
-	R_BlendLightmaps ();
-	
+	GL_UseShader (&sh_world);
+	Mat4_Identity (identity);
+	loc = glGetUniformLocation (sh_world.prog, "u_model");
+	if (loc >= 0)
+		glUniformMatrix4fv (loc, 1, GL_FALSE, identity);
+
+	glBindVertexArray (gl_world_vao);
+
+	R_RecursiveWorldNode (r_worldmodel->nodes);
+
 	R_DrawSkyBox ();
-
-	R_DrawTriangleOutlines ();
 }
 
 
@@ -1268,41 +632,38 @@ void R_MarkLeaves (void)
 	mleaf_t	*leaf;
 	int		cluster;
 
-	if (r_oldviewcluster == r_viewcluster && r_oldviewcluster2 == r_viewcluster2 && !r_novis->value && r_viewcluster != -1)
+	if (r_oldviewcluster == r_viewcluster && r_oldviewcluster2 == r_viewcluster2
+	        && !r_novis->value && r_viewcluster != -1)
 		return;
 
-	// development aid to let you run around and see exactly where
-	// the pvs ends
 	if (gl_lockpvs->value)
 		return;
 
 	r_visframecount++;
-	r_oldviewcluster = r_viewcluster;
+	r_oldviewcluster  = r_viewcluster;
 	r_oldviewcluster2 = r_viewcluster2;
 
 	if (r_novis->value || r_viewcluster == -1 || !r_worldmodel->vis)
 	{
-		// mark everything
-		for (i=0 ; i<r_worldmodel->numleafs ; i++)
+		for (i = 0; i < r_worldmodel->numleafs; i++)
 			r_worldmodel->leafs[i].visframe = r_visframecount;
-		for (i=0 ; i<r_worldmodel->numnodes ; i++)
+		for (i = 0; i < r_worldmodel->numnodes; i++)
 			r_worldmodel->nodes[i].visframe = r_visframecount;
 		return;
 	}
 
 	vis = Mod_ClusterPVS (r_viewcluster, r_worldmodel);
-	// may have to combine two clusters because of solid water boundaries
 	if (r_viewcluster2 != r_viewcluster)
 	{
 		memcpy (fatvis, vis, (r_worldmodel->numleafs+7)/8);
 		vis = Mod_ClusterPVS (r_viewcluster2, r_worldmodel);
 		c = (r_worldmodel->numleafs+31)/32;
-		for (i=0 ; i<c ; i++)
+		for (i = 0; i < c; i++)
 			((int *)fatvis)[i] |= ((int *)vis)[i];
 		vis = fatvis;
 	}
-	
-	for (i=0,leaf=r_worldmodel->leafs ; i<r_worldmodel->numleafs ; i++, leaf++)
+
+	for (i = 0, leaf = r_worldmodel->leafs; i < r_worldmodel->numleafs; i++, leaf++)
 	{
 		cluster = leaf->cluster;
 		if (cluster == -1)
@@ -1319,25 +680,7 @@ void R_MarkLeaves (void)
 			} while (node);
 		}
 	}
-
-#if 0
-	for (i=0 ; i<r_worldmodel->vis->numclusters ; i++)
-	{
-		if (vis[i>>3] & (1<<(i&7)))
-		{
-			node = (mnode_t *)&r_worldmodel->leafs[i];	// FIXME: cluster
-			do
-			{
-				if (node->visframe == r_visframecount)
-					break;
-				node->visframe = r_visframecount;
-				node = node->parent;
-			} while (node);
-		}
-	}
-#endif
 }
-
 
 
 /*
@@ -1357,54 +700,38 @@ static void LM_UploadBlock( qboolean dynamic )
 {
 	int texture;
 	int height = 0;
+	int i;
 
-	if ( dynamic )
+	if (dynamic)
 	{
 		texture = 0;
+		for (i = 0; i < BLOCK_WIDTH; i++)
+		{
+			if (gl_lms.allocated[i] > height)
+				height = gl_lms.allocated[i];
+		}
+		if (height == 0) return;
+
+		glTextureSubImage2D (s_lm_tex[texture], 0,
+		                     0, 0, BLOCK_WIDTH, height,
+		                     GL_LIGHTMAP_FORMAT, GL_UNSIGNED_BYTE,
+		                     gl_lms.lightmap_buffer);
 	}
 	else
 	{
 		texture = gl_lms.current_lightmap_texture;
-	}
 
-	GL_Bind( gl_state.lightmap_textures + texture );
-	qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTextureSubImage2D (s_lm_tex[texture], 0,
+		                     0, 0, BLOCK_WIDTH, BLOCK_HEIGHT,
+		                     GL_LIGHTMAP_FORMAT, GL_UNSIGNED_BYTE,
+		                     gl_lms.lightmap_buffer);
 
-	if ( dynamic )
-	{
-		int i;
-
-		for ( i = 0; i < BLOCK_WIDTH; i++ )
-		{
-			if ( gl_lms.allocated[i] > height )
-				height = gl_lms.allocated[i];
-		}
-
-		qglTexSubImage2D( GL_TEXTURE_2D, 
-						  0,
-						  0, 0,
-						  BLOCK_WIDTH, height,
-						  GL_LIGHTMAP_FORMAT,
-						  GL_UNSIGNED_BYTE,
-						  gl_lms.lightmap_buffer );
-	}
-	else
-	{
-		qglTexImage2D( GL_TEXTURE_2D, 
-					   0, 
-					   gl_lms.internal_format,
-					   BLOCK_WIDTH, BLOCK_HEIGHT, 
-					   0, 
-					   GL_LIGHTMAP_FORMAT, 
-					   GL_UNSIGNED_BYTE, 
-					   gl_lms.lightmap_buffer );
-		if ( ++gl_lms.current_lightmap_texture == MAX_LIGHTMAPS )
-			ri.Sys_Error( ERR_DROP, "LM_UploadBlock() - MAX_LIGHTMAPS exceeded\n" );
+		if (++gl_lms.current_lightmap_texture == MAX_LIGHTMAPS)
+			ri.Sys_Error (ERR_DROP, "LM_UploadBlock() - MAX_LIGHTMAPS exceeded\n");
 	}
 }
 
-// returns a texture number and the position inside it
+/* returns a texture number and the position inside it */
 static qboolean LM_AllocBlock (int w, int h, int *x, int *y)
 {
 	int		i, j;
@@ -1412,11 +739,11 @@ static qboolean LM_AllocBlock (int w, int h, int *x, int *y)
 
 	best = BLOCK_HEIGHT;
 
-	for (i=0 ; i<BLOCK_WIDTH-w ; i++)
+	for (i = 0; i < BLOCK_WIDTH-w; i++)
 	{
 		best2 = 0;
 
-		for (j=0 ; j<w ; j++)
+		for (j = 0; j < w; j++)
 		{
 			if (gl_lms.allocated[i+j] >= best)
 				break;
@@ -1424,7 +751,7 @@ static qboolean LM_AllocBlock (int w, int h, int *x, int *y)
 				best2 = gl_lms.allocated[i+j];
 		}
 		if (j == w)
-		{	// this is a valid spot
+		{
 			*x = i;
 			*y = best = best2;
 		}
@@ -1433,7 +760,7 @@ static qboolean LM_AllocBlock (int w, int h, int *x, int *y)
 	if (best + h > BLOCK_HEIGHT)
 		return false;
 
-	for (i=0 ; i<w ; i++)
+	for (i = 0; i < w; i++)
 		gl_lms.allocated[*x + i] = best + h;
 
 	return true;
@@ -1454,22 +781,19 @@ void GL_BuildPolygonFromSurface(msurface_t *fa)
 	glpoly_t	*poly;
 	vec3_t		total;
 
-// reconstruct the polygon
-	pedges = currentmodel->edges;
+	pedges    = currentmodel->edges;
 	lnumverts = fa->numedges;
-	vertpage = 0;
+	vertpage  = 0;
 
 	VectorClear (total);
-	//
-	// draw texture
-	//
+
 	poly = Hunk_Alloc (sizeof(glpoly_t) + (lnumverts-4) * VERTEXSIZE*sizeof(float));
-	poly->next = fa->polys;
-	poly->flags = fa->flags;
-	fa->polys = poly;
+	poly->next   = fa->polys;
+	poly->flags  = fa->flags;
+	fa->polys    = poly;
 	poly->numverts = lnumverts;
 
-	for (i=0 ; i<lnumverts ; i++)
+	for (i = 0; i < lnumverts; i++)
 	{
 		lindex = currentmodel->surfedges[fa->firstedge + i];
 
@@ -1483,6 +807,7 @@ void GL_BuildPolygonFromSurface(msurface_t *fa)
 			r_pedge = &pedges[-lindex];
 			vec = currentmodel->vertexes[r_pedge->v[1]].position;
 		}
+
 		s = DotProduct (vec, fa->texinfo->vecs[0]) + fa->texinfo->vecs[0][3];
 		s /= fa->texinfo->image->width;
 
@@ -1494,27 +819,24 @@ void GL_BuildPolygonFromSurface(msurface_t *fa)
 		poly->verts[i][3] = s;
 		poly->verts[i][4] = t;
 
-		//
-		// lightmap texture coordinates
-		//
+		/* lightmap texture coordinates */
 		s = DotProduct (vec, fa->texinfo->vecs[0]) + fa->texinfo->vecs[0][3];
 		s -= fa->texturemins[0];
 		s += fa->light_s*16;
 		s += 8;
-		s /= BLOCK_WIDTH*16; //fa->texinfo->texture->width;
+		s /= BLOCK_WIDTH*16;
 
 		t = DotProduct (vec, fa->texinfo->vecs[1]) + fa->texinfo->vecs[1][3];
 		t -= fa->texturemins[1];
 		t += fa->light_t*16;
 		t += 8;
-		t /= BLOCK_HEIGHT*16; //fa->texinfo->texture->height;
+		t /= BLOCK_HEIGHT*16;
 
 		poly->verts[i][5] = s;
 		poly->verts[i][6] = t;
 	}
 
 	poly->numverts = lnumverts;
-
 }
 
 /*
@@ -1533,13 +855,14 @@ void GL_CreateSurfaceLightmap (msurface_t *surf)
 	smax = (surf->extents[0]>>4)+1;
 	tmax = (surf->extents[1]>>4)+1;
 
-	if ( !LM_AllocBlock( smax, tmax, &surf->light_s, &surf->light_t ) )
+	if (!LM_AllocBlock (smax, tmax, &surf->light_s, &surf->light_t))
 	{
-		LM_UploadBlock( false );
-		LM_InitBlock();
-		if ( !LM_AllocBlock( smax, tmax, &surf->light_s, &surf->light_t ) )
+		LM_UploadBlock (false);
+		LM_InitBlock ();
+		if (!LM_AllocBlock (smax, tmax, &surf->light_s, &surf->light_t))
 		{
-			ri.Sys_Error( ERR_FATAL, "Consecutive calls to LM_AllocBlock(%d,%d) failed\n", smax, tmax );
+			ri.Sys_Error (ERR_FATAL,
+			    "Consecutive calls to LM_AllocBlock(%d,%d) failed\n", smax, tmax);
 		}
 	}
 
@@ -1548,7 +871,7 @@ void GL_CreateSurfaceLightmap (msurface_t *surf)
 	base = gl_lms.lightmap_buffer;
 	base += (surf->light_t * BLOCK_WIDTH + surf->light_s) * LIGHTMAP_BYTES;
 
-	R_SetCacheState( surf );
+	R_SetCacheState (surf);
 	R_BuildLightMap (surf, base, BLOCK_WIDTH*LIGHTMAP_BYTES);
 }
 
@@ -1556,95 +879,53 @@ void GL_CreateSurfaceLightmap (msurface_t *surf)
 /*
 ==================
 GL_BeginBuildingLightmaps
-
 ==================
 */
 void GL_BeginBuildingLightmaps (model_t *m)
 {
 	static lightstyle_t	lightstyles[MAX_LIGHTSTYLES];
 	int				i;
-	unsigned		dummy[128*128];
 
-	memset( gl_lms.allocated, 0, sizeof(gl_lms.allocated) );
+	memset (gl_lms.allocated, 0, sizeof(gl_lms.allocated));
 
-	r_framecount = 1;		// no dlightcache
-
-	GL_EnableMultitexture( true );
-	GL_SelectTexture( GL_TEXTURE1_SGIS );
+	r_framecount = 1;		/* no dlightcache */
 
 	/*
-	** setup the base lightstyles so the lightmaps won't have to be regenerated
-	** the first time they're seen
+	** Set up base lightstyles so lightmaps won't need regeneration
+	** the first time they're seen.
 	*/
-	for (i=0 ; i<MAX_LIGHTSTYLES ; i++)
+	for (i = 0; i < MAX_LIGHTSTYLES; i++)
 	{
 		lightstyles[i].rgb[0] = 1;
 		lightstyles[i].rgb[1] = 1;
 		lightstyles[i].rgb[2] = 1;
-		lightstyles[i].white = 3;
+		lightstyles[i].white  = 3;
 	}
 	r_newrefdef.lightstyles = lightstyles;
 
-	if (!gl_state.lightmap_textures)
+	/* Reset per-session diagnostics */
+	s_surf_error_reported = 0;
+	s_surf_call_count     = 0;
+	s_world_diag_done     = 0;
+
+	/* Free any previously allocated lightmap textures */
+	if (s_lm_tex[0])
 	{
-		gl_state.lightmap_textures	= TEXNUM_LIGHTMAPS;
-//		gl_state.lightmap_textures	= gl_state.texture_extension_number;
-//		gl_state.texture_extension_number = gl_state.lightmap_textures + MAX_LIGHTMAPS;
+		glDeleteTextures (MAX_LIGHTMAPS, s_lm_tex);
+		memset (s_lm_tex, 0, sizeof(s_lm_tex));
 	}
 
+	/* Create all lightmap texture objects with immutable RGBA8 storage */
+	glCreateTextures (GL_TEXTURE_2D, MAX_LIGHTMAPS, s_lm_tex);
+	for (i = 0; i < MAX_LIGHTMAPS; i++)
+	{
+		glTextureStorage2D  (s_lm_tex[i], 1, GL_RGBA8, BLOCK_WIDTH, BLOCK_HEIGHT);
+		glTextureParameteri (s_lm_tex[i], GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTextureParameteri (s_lm_tex[i], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	}
+
+	gl_state.lightmap_textures = TEXNUM_LIGHTMAPS;	/* keep for compat */
 	gl_lms.current_lightmap_texture = 1;
-
-	/*
-	** if mono lightmaps are enabled and we want to use alpha
-	** blending (a,1-a) then we're likely running on a 3DLabs
-	** Permedia2.  In a perfect world we'd use a GL_ALPHA lightmap
-	** in order to conserve space and maximize bandwidth, however 
-	** this isn't a perfect world.
-	**
-	** So we have to use alpha lightmaps, but stored in GL_RGBA format,
-	** which means we only get 1/16th the color resolution we should when
-	** using alpha lightmaps.  If we find another board that supports
-	** only alpha lightmaps but that can at least support the GL_ALPHA
-	** format then we should change this code to use real alpha maps.
-	*/
-	if ( toupper( gl_monolightmap->string[0] ) == 'A' )
-	{
-		gl_lms.internal_format = gl_tex_alpha_format;
-	}
-	/*
-	** try to do hacked colored lighting with a blended texture
-	*/
-	else if ( toupper( gl_monolightmap->string[0] ) == 'C' )
-	{
-		gl_lms.internal_format = gl_tex_alpha_format;
-	}
-	else if ( toupper( gl_monolightmap->string[0] ) == 'I' )
-	{
-		gl_lms.internal_format = GL_INTENSITY8;
-	}
-	else if ( toupper( gl_monolightmap->string[0] ) == 'L' ) 
-	{
-		gl_lms.internal_format = GL_LUMINANCE8;
-	}
-	else
-	{
-		gl_lms.internal_format = gl_tex_solid_format;
-	}
-
-	/*
-	** initialize the dynamic lightmap texture
-	*/
-	GL_Bind( gl_state.lightmap_textures + 0 );
-	qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	qglTexImage2D( GL_TEXTURE_2D, 
-				   0, 
-				   gl_lms.internal_format,
-				   BLOCK_WIDTH, BLOCK_HEIGHT, 
-				   0, 
-				   GL_LIGHTMAP_FORMAT, 
-				   GL_UNSIGNED_BYTE, 
-				   dummy );
 }
 
 /*
@@ -1654,7 +935,5 @@ GL_EndBuildingLightmaps
 */
 void GL_EndBuildingLightmaps (void)
 {
-	LM_UploadBlock( false );
-	GL_EnableMultitexture( false );
+	LM_UploadBlock (false);
 }
-

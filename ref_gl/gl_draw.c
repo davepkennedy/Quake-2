@@ -8,7 +8,7 @@ of the License, or (at your option) any later version.
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 See the GNU General Public License for more details.
 
@@ -18,15 +18,87 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 */
 
-// draw.c
+/*
+** gl_draw.c - OpenGL 4.5 Core Profile 2D rendering
+**
+** All Draw_* functions use the persistent-mapped 2D ring buffer (gl_vbo.c)
+** together with the sh_draw2d shader.  Textures are bound with
+** glBindTextureUnit(0, ...).  State is batched: we only flush when the
+** bound texture or u_has_texture flag changes.
+**
+** sh_draw2d vertex layout (draw2d_vert_t, 32 bytes):
+**   attrib 0: vec2 pos   (screen space, matched to ortho proj)
+**   attrib 1: vec2 uv
+**   attrib 2: vec4 color
+*/
 
 #include "gl_local.h"
 
-image_t		*draw_chars;
+image_t		*draw_chars;		/* conchars atlas */
 
-extern	qboolean	scrap_dirty;
+extern qboolean	scrap_dirty;
 void Scrap_Upload (void);
 
+/* Scratch GL texture for cinematic frames */
+static GLuint	s_cine_tex  = 0;
+
+/* Batching state - flush when either of these changes */
+static int		s_cur_texnum  = -1;
+static float	s_cur_has_tex = -1.0f;
+
+/* ================================================================
+   Internal helpers
+   ================================================================ */
+
+/*
+** Set2D
+**
+** Flush pending vertices, then bind a new texture and set u_has_texture.
+** Call before the first quad of a new texture/state combination.
+*/
+static void Set2D(int texnum, float has_texture)
+{
+	if (texnum != s_cur_texnum || has_texture != s_cur_has_tex)
+	{
+		GL_Flush2D();
+		s_cur_texnum  = texnum;
+		s_cur_has_tex = has_texture;
+
+		if (has_texture > 0.5f && texnum > 0)
+			glBindTextureUnit(0, (GLuint)texnum);
+
+		if (sh_draw2d.u_has_texture >= 0)
+			glUniform1f(sh_draw2d.u_has_texture, has_texture);
+	}
+}
+
+/*
+** Push2DQuad
+**
+** Append 6 vertices (2 triangles) into the 2D ring buffer.
+** Caller must call Set2D() first to flush on state change.
+*/
+static void Push2DQuad(
+	float x0, float y0, float x1, float y1,
+	float s0, float t0, float s1, float t1,
+	float r,  float g,  float b,  float a)
+{
+	draw2d_vert_t *v = GL_Reserve2D(6);
+	if (!v) return;
+
+	/* triangle 1: TL, TR, BR */
+	v[0].x=x0; v[0].y=y0; v[0].s=s0; v[0].t=t0; v[0].r=r; v[0].g=g; v[0].b=b; v[0].a=a;
+	v[1].x=x1; v[1].y=y0; v[1].s=s1; v[1].t=t0; v[1].r=r; v[1].g=g; v[1].b=b; v[1].a=a;
+	v[2].x=x1; v[2].y=y1; v[2].s=s1; v[2].t=t1; v[2].r=r; v[2].g=g; v[2].b=b; v[2].a=a;
+	/* triangle 2: TL, BR, BL */
+	v[3]=v[0];
+	v[4]=v[2];
+	v[5].x=x0; v[5].y=y1; v[5].s=s0; v[5].t=t1; v[5].r=r; v[5].g=g; v[5].b=b; v[5].a=a;
+}
+
+/* ================================================================
+   Public API
+   ================================================================ */
 
 /*
 ===============
@@ -35,56 +107,11 @@ Draw_InitLocal
 */
 void Draw_InitLocal (void)
 {
-	// load console characters (don't bilerp characters)
 	draw_chars = GL_FindImage ("pics/conchars.pcx", it_pic);
-	GL_Bind( draw_chars->texnum );
-	qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-}
 
-
-
-/*
-================
-Draw_Char
-
-Draws one 8*8 graphics character with 0 being transparent.
-It can be clipped to the top of the screen to allow the console to be
-smoothly scrolled off.
-================
-*/
-void Draw_Char (int x, int y, int num)
-{
-	int				row, col;
-	float			frow, fcol, size;
-
-	num &= 255;
-	
-	if ( (num&127) == 32 )
-		return;		// space
-
-	if (y <= -8)
-		return;			// totally off screen
-
-	row = num>>4;
-	col = num&15;
-
-	frow = row*0.0625;
-	fcol = col*0.0625;
-	size = 0.0625;
-
-	GL_Bind (draw_chars->texnum);
-
-	qglBegin (GL_QUADS);
-	qglTexCoord2f (fcol, frow);
-	qglVertex2f (x, y);
-	qglTexCoord2f (fcol + size, frow);
-	qglVertex2f (x+8, y);
-	qglTexCoord2f (fcol + size, frow + size);
-	qglVertex2f (x+8, y+8);
-	qglTexCoord2f (fcol, frow + size);
-	qglVertex2f (x, y+8);
-	qglEnd ();
+	/* Reset batch state */
+	s_cur_texnum  = -1;
+	s_cur_has_tex = -1.0f;
 }
 
 /*
@@ -92,9 +119,9 @@ void Draw_Char (int x, int y, int num)
 Draw_FindPic
 =============
 */
-image_t	*Draw_FindPic (char *name)
+image_t *Draw_FindPic (char *name)
 {
-	image_t *gl;
+	image_t	*gl;
 	char	fullname[MAX_QPATH];
 
 	if (name[0] != '/' && name[0] != '\\')
@@ -128,6 +155,42 @@ void Draw_GetPicSize (int *w, int *h, char *pic)
 }
 
 /*
+================
+Draw_Char
+
+Draws one 8*8 graphics character from the conchars atlas.
+Character 32 (space) and chars with y <= -8 are silently skipped.
+================
+*/
+void Draw_Char (int x, int y, int num)
+{
+	int		row, col;
+	float	frow, fcol, size;
+
+	num &= 255;
+
+	if ( (num&127) == 32 )
+		return;		/* space */
+
+	if (y <= -8)
+		return;		/* totally off screen */
+
+	row  = num >> 4;
+	col  = num & 15;
+	frow = row  * 0.0625f;
+	fcol = col  * 0.0625f;
+	size =        0.0625f;
+
+	GL_UseShader(&sh_draw2d);
+	Set2D(draw_chars->texnum, 1.0f);
+	Push2DQuad((float)x,     (float)y,
+	           (float)(x+8), (float)(y+8),
+	           fcol,        frow,
+	           fcol + size, frow + size,
+	           1, 1, 1, 1);
+}
+
+/*
 =============
 Draw_StretchPic
 =============
@@ -146,25 +209,13 @@ void Draw_StretchPic (int x, int y, int w, int h, char *pic)
 	if (scrap_dirty)
 		Scrap_Upload ();
 
-	if ( ( ( gl_config.renderer == GL_RENDERER_MCD ) || ( gl_config.renderer & GL_RENDERER_RENDITION ) ) && !gl->has_alpha)
-		qglDisable (GL_ALPHA_TEST);
-
-	GL_Bind (gl->texnum);
-	qglBegin (GL_QUADS);
-	qglTexCoord2f (gl->sl, gl->tl);
-	qglVertex2f (x, y);
-	qglTexCoord2f (gl->sh, gl->tl);
-	qglVertex2f (x+w, y);
-	qglTexCoord2f (gl->sh, gl->th);
-	qglVertex2f (x+w, y+h);
-	qglTexCoord2f (gl->sl, gl->th);
-	qglVertex2f (x, y+h);
-	qglEnd ();
-
-	if ( ( ( gl_config.renderer == GL_RENDERER_MCD ) || ( gl_config.renderer & GL_RENDERER_RENDITION ) ) && !gl->has_alpha)
-		qglEnable (GL_ALPHA_TEST);
+	GL_UseShader(&sh_draw2d);
+	Set2D(gl->texnum, 1.0f);
+	Push2DQuad((float)x,     (float)y,
+	           (float)(x+w), (float)(y+h),
+	           gl->sl, gl->tl, gl->sh, gl->th,
+	           1, 1, 1, 1);
 }
-
 
 /*
 =============
@@ -184,23 +235,12 @@ void Draw_Pic (int x, int y, char *pic)
 	if (scrap_dirty)
 		Scrap_Upload ();
 
-	if ( ( ( gl_config.renderer == GL_RENDERER_MCD ) || ( gl_config.renderer & GL_RENDERER_RENDITION ) ) && !gl->has_alpha)
-		qglDisable (GL_ALPHA_TEST);
-
-	GL_Bind (gl->texnum);
-	qglBegin (GL_QUADS);
-	qglTexCoord2f (gl->sl, gl->tl);
-	qglVertex2f (x, y);
-	qglTexCoord2f (gl->sh, gl->tl);
-	qglVertex2f (x+gl->width, y);
-	qglTexCoord2f (gl->sh, gl->th);
-	qglVertex2f (x+gl->width, y+gl->height);
-	qglTexCoord2f (gl->sl, gl->th);
-	qglVertex2f (x, y+gl->height);
-	qglEnd ();
-
-	if ( ( ( gl_config.renderer == GL_RENDERER_MCD ) || ( gl_config.renderer & GL_RENDERER_RENDITION ) )  && !gl->has_alpha)
-		qglEnable (GL_ALPHA_TEST);
+	GL_UseShader(&sh_draw2d);
+	Set2D(gl->texnum, 1.0f);
+	Push2DQuad((float)x,            (float)y,
+	           (float)(x+gl->width),(float)(y+gl->height),
+	           gl->sl, gl->tl, gl->sh, gl->th,
+	           1, 1, 1, 1);
 }
 
 /*
@@ -222,31 +262,20 @@ void Draw_TileClear (int x, int y, int w, int h, char *pic)
 		return;
 	}
 
-	if ( ( ( gl_config.renderer == GL_RENDERER_MCD ) || ( gl_config.renderer & GL_RENDERER_RENDITION ) )  && !image->has_alpha)
-		qglDisable (GL_ALPHA_TEST);
-
-	GL_Bind (image->texnum);
-	qglBegin (GL_QUADS);
-	qglTexCoord2f (x/64.0, y/64.0);
-	qglVertex2f (x, y);
-	qglTexCoord2f ( (x+w)/64.0, y/64.0);
-	qglVertex2f (x+w, y);
-	qglTexCoord2f ( (x+w)/64.0, (y+h)/64.0);
-	qglVertex2f (x+w, y+h);
-	qglTexCoord2f ( x/64.0, (y+h)/64.0 );
-	qglVertex2f (x, y+h);
-	qglEnd ();
-
-	if ( ( ( gl_config.renderer == GL_RENDERER_MCD ) || ( gl_config.renderer & GL_RENDERER_RENDITION ) )  && !image->has_alpha)
-		qglEnable (GL_ALPHA_TEST);
+	GL_UseShader(&sh_draw2d);
+	Set2D(image->texnum, 1.0f);
+	Push2DQuad((float)x,     (float)y,
+	           (float)(x+w), (float)(y+h),
+	           x/64.0f,        y/64.0f,
+	           (float)(x+w)/64.0f, (float)(y+h)/64.0f,
+	           1, 1, 1, 1);
 }
-
 
 /*
 =============
 Draw_Fill
 
-Fills a box of pixels with a single color
+Fills a box of pixels with a single colour from the game palette.
 =============
 */
 void Draw_Fill (int x, int y, int w, int h, int c)
@@ -260,58 +289,44 @@ void Draw_Fill (int x, int y, int w, int h, int c)
 	if ( (unsigned)c > 255)
 		ri.Sys_Error (ERR_FATAL, "Draw_Fill: bad color");
 
-	qglDisable (GL_TEXTURE_2D);
-
 	color.c = d_8to24table[c];
-	qglColor3f (color.v[0]/255.0,
-		color.v[1]/255.0,
-		color.v[2]/255.0);
 
-	qglBegin (GL_QUADS);
-
-	qglVertex2f (x,y);
-	qglVertex2f (x+w, y);
-	qglVertex2f (x+w, y+h);
-	qglVertex2f (x, y+h);
-
-	qglEnd ();
-	qglColor3f (1,1,1);
-	qglEnable (GL_TEXTURE_2D);
+	GL_UseShader(&sh_draw2d);
+	Set2D(0, 0.0f);   /* no texture */
+	Push2DQuad((float)x,     (float)y,
+	           (float)(x+w), (float)(y+h),
+	           0, 0, 1, 1,
+	           color.v[0]/255.0f,
+	           color.v[1]/255.0f,
+	           color.v[2]/255.0f,
+	           1.0f);
 }
-
-//=============================================================================
 
 /*
 ================
 Draw_FadeScreen
-
 ================
 */
 void Draw_FadeScreen (void)
 {
-	qglEnable (GL_BLEND);
-	qglDisable (GL_TEXTURE_2D);
-	qglColor4f (0, 0, 0, 0.8);
-	qglBegin (GL_QUADS);
+	GL_UseShader(&sh_draw2d);
+	qglEnable(GL_BLEND);
 
-	qglVertex2f (0,0);
-	qglVertex2f (vid.width, 0);
-	qglVertex2f (vid.width, vid.height);
-	qglVertex2f (0, vid.height);
+	Set2D(0, 0.0f);   /* no texture */
+	Push2DQuad(0,                 0,
+	           (float)vid.width,  (float)vid.height,
+	           0, 0, 1, 1,
+	           0, 0, 0, 0.8f);
+	GL_Flush2D();
 
-	qglEnd ();
-	qglColor4f (1,1,1,1);
-	qglEnable (GL_TEXTURE_2D);
-	qglDisable (GL_BLEND);
+	qglDisable(GL_BLEND);
 }
-
-
-//====================================================================
-
 
 /*
 =============
 Draw_StretchRaw
+
+Draws a raw cinematic frame (palettised input, RGBA output).
 =============
 */
 extern unsigned	r_rawpalette[256];
@@ -319,7 +334,6 @@ extern unsigned	r_rawpalette[256];
 void Draw_StretchRaw (int x, int y, int w, int h, int cols, int rows, byte *data)
 {
 	unsigned	image32[256*256];
-	unsigned char image8[256*256];
 	int			i, j, trows;
 	byte		*source;
 	int			frac, fracstep;
@@ -327,89 +341,57 @@ void Draw_StretchRaw (int x, int y, int w, int h, int cols, int rows, byte *data
 	int			row;
 	float		t;
 
-	GL_Bind (0);
-
-	if (rows<=256)
+	if (rows <= 256)
 	{
 		hscale = 1;
-		trows = rows;
+		trows  = rows;
 	}
 	else
 	{
-		hscale = rows/256.0;
-		trows = 256;
+		hscale = rows / 256.0f;
+		trows  = 256;
 	}
-	t = rows*hscale / 256;
+	t = rows * hscale / 256.0f;
 
-	if ( !qglColorTableEXT )
+	/* Expand 8-bit palettised frame to RGBA */
 	{
 		unsigned *dest;
-
-		for (i=0 ; i<trows ; i++)
+		for (i = 0; i < trows; i++)
 		{
-			row = (int)(i*hscale);
+			row      = (int)(i * hscale);
 			if (row > rows)
 				break;
-			source = data + cols*row;
-			dest = &image32[i*256];
-			fracstep = cols*0x10000/256;
-			frac = fracstep >> 1;
-			for (j=0 ; j<256 ; j++)
+			source   = data + cols * row;
+			dest     = &image32[i * 256];
+			fracstep = cols * 0x10000 / 256;
+			frac     = fracstep >> 1;
+			for (j = 0; j < 256; j++)
 			{
-				dest[j] = r_rawpalette[source[frac>>16]];
-				frac += fracstep;
+				dest[j] = r_rawpalette[source[frac >> 16]];
+				frac   += fracstep;
 			}
 		}
-
-		qglTexImage2D (GL_TEXTURE_2D, 0, gl_tex_solid_format, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, image32);
 	}
-	else
+
+	/* Create or reuse the cinematic texture */
+	if (!s_cine_tex)
 	{
-		unsigned char *dest;
-
-		for (i=0 ; i<trows ; i++)
-		{
-			row = (int)(i*hscale);
-			if (row > rows)
-				break;
-			source = data + cols*row;
-			dest = &image8[i*256];
-			fracstep = cols*0x10000/256;
-			frac = fracstep >> 1;
-			for (j=0 ; j<256 ; j++)
-			{
-				dest[j] = source[frac>>16];
-				frac += fracstep;
-			}
-		}
-
-		qglTexImage2D( GL_TEXTURE_2D, 
-			           0, 
-					   GL_COLOR_INDEX8_EXT, 
-					   256, 256, 
-					   0, 
-					   GL_COLOR_INDEX, 
-					   GL_UNSIGNED_BYTE, 
-					   image8 );
+		glCreateTextures(GL_TEXTURE_2D, 1, &s_cine_tex);
+		glTextureStorage2D(s_cine_tex, 1, GL_RGBA8, 256, 256);
+		glTextureParameteri(s_cine_tex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTextureParameteri(s_cine_tex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	}
-	qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
-	if ( ( gl_config.renderer == GL_RENDERER_MCD ) || ( gl_config.renderer & GL_RENDERER_RENDITION ) ) 
-		qglDisable (GL_ALPHA_TEST);
+	glTextureSubImage2D(s_cine_tex, 0,
+	                    0, 0, 256, 256,
+	                    GL_RGBA, GL_UNSIGNED_BYTE, image32);
 
-	qglBegin (GL_QUADS);
-	qglTexCoord2f (0, 0);
-	qglVertex2f (x, y);
-	qglTexCoord2f (1, 0);
-	qglVertex2f (x+w, y);
-	qglTexCoord2f (1, t);
-	qglVertex2f (x+w, y+h);
-	qglTexCoord2f (0, t);
-	qglVertex2f (x, y+h);
-	qglEnd ();
-
-	if ( ( gl_config.renderer == GL_RENDERER_MCD ) || ( gl_config.renderer & GL_RENDERER_RENDITION ) ) 
-		qglEnable (GL_ALPHA_TEST);
+	GL_UseShader(&sh_draw2d);
+	Set2D((int)s_cine_tex, 1.0f);
+	Push2DQuad((float)x,     (float)y,
+	           (float)(x+w), (float)(y+h),
+	           0,    0,
+	           1.0f, t,
+	           1, 1, 1, 1);
+	GL_Flush2D();
 }
-

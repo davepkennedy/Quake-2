@@ -8,7 +8,7 @@ of the License, or (at your option) any later version.
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 See the GNU General Public License for more details.
 
@@ -31,7 +31,6 @@ image_t	*sky_images[6];
 msurface_t	*warpface;
 
 #define	SUBDIVIDE_SIZE	64
-//#define	SUBDIVIDE_SIZE	1024
 
 void BoundPoly (int numverts, float *verts, vec3_t mins, vec3_t maxs)
 {
@@ -192,8 +191,6 @@ void GL_SubdivideSurface (msurface_t *fa)
 
 //=========================================================
 
-
-
 // speed up sin calculations - Ed
 float	r_turbsin[] =
 {
@@ -203,54 +200,28 @@ float	r_turbsin[] =
 
 /*
 =============
+WaterWarpPolyVerts
+
+Water warp is now handled by sh_world_alpha with u_warp=1.0 in the fragment
+shader.  The world VBO already contains the subdivided polygon data.
+=============
+*/
+glpoly_t *WaterWarpPolyVerts (glpoly_t *p)
+{
+	return p;
+}
+
+/*
+=============
 EmitWaterPolys
 
-Does a water warp on the pre-fragmented glpoly_t chain
+Water surfaces are rendered via the world VBO path with sh_world_alpha.
+This function is kept as a stub so existing call sites compile.
 =============
 */
 void EmitWaterPolys (msurface_t *fa)
 {
-	glpoly_t	*p, *bp;
-	float		*v;
-	int			i;
-	float		s, t, os, ot;
-	float		scroll;
-	float		rdt = r_newrefdef.time;
-
-	if (fa->texinfo->flags & SURF_FLOWING)
-		scroll = -64 * ( (r_newrefdef.time*0.5) - (int)(r_newrefdef.time*0.5) );
-	else
-		scroll = 0;
-	for (bp=fa->polys ; bp ; bp=bp->next)
-	{
-		p = bp;
-
-		qglBegin (GL_TRIANGLE_FAN);
-		for (i=0,v=p->verts[0] ; i<p->numverts ; i++, v+=VERTEXSIZE)
-		{
-			os = v[3];
-			ot = v[4];
-
-#if !id386
-			s = os + r_turbsin[(int)((ot*0.125+r_newrefdef.time) * TURBSCALE) & 255];
-#else
-			s = os + r_turbsin[Q_ftol( ((ot*0.125+rdt) * TURBSCALE) ) & 255];
-#endif
-			s += scroll;
-			s *= (1.0/64);
-
-#if !id386
-			t = ot + r_turbsin[(int)((os*0.125+rdt) * TURBSCALE) & 255];
-#else
-			t = ot + r_turbsin[Q_ftol( ((os*0.125+rdt) * TURBSCALE) ) & 255];
-#endif
-			t *= (1.0/64);
-
-			qglTexCoord2f (s, t);
-			qglVertex3fv (v);
-		}
-		qglEnd ();
-	}
+	/* no-op: handled by world rendering path with u_warp shader */
 }
 
 
@@ -263,7 +234,7 @@ vec3_t	skyclip[6] = {
 	{0,-1,1},
 	{0,1,1},
 	{1,0,1},
-	{-1,0,1} 
+	{-1,0,1}
 };
 int	c_sky;
 
@@ -311,16 +282,6 @@ void DrawSkyPolygon (int nump, vec3_t vecs)
 	float	*vp;
 
 	c_sky++;
-#if 0
-glBegin (GL_POLYGON);
-for (i=0 ; i<nump ; i++, vecs+=3)
-{
-	VectorAdd(vecs, r_origin, v);
-	qglVertex3fv (v);
-}
-glEnd();
-return;
-#endif
 	// decide which face it maps to
 	VectorCopy (vec3_origin, v);
 	for (i=0, vp=vecs ; i<nump ; i++, vp+=3)
@@ -517,7 +478,18 @@ void R_ClearSkyBox (void)
 }
 
 
-void MakeSkyVec (float s, float t, int axis)
+/*
+==============
+Sky box rendering -- Core Profile (no immediate mode)
+==============
+*/
+
+typedef struct {
+	float x, y, z;
+	float s, t;
+} sky_vert_t;   /* 20 bytes, stride 20 */
+
+static void MakeSkyVec_Out (float s, float t, int axis, sky_vert_t *out)
 {
 	vec3_t		v, b;
 	int			j, k;
@@ -536,8 +508,8 @@ void MakeSkyVec (float s, float t, int axis)
 	}
 
 	// avoid bilerp seam
-	s = (s+1)*0.5;
-	t = (t+1)*0.5;
+	s = (s+1)*0.5f;
+	t = (t+1)*0.5f;
 
 	if (s < sky_min)
 		s = sky_min;
@@ -548,9 +520,13 @@ void MakeSkyVec (float s, float t, int axis)
 	else if (t > sky_max)
 		t = sky_max;
 
-	t = 1.0 - t;
-	qglTexCoord2f (s, t);
-	qglVertex3fv (v);
+	t = 1.0f - t;
+
+	out->x = v[0];
+	out->y = v[1];
+	out->z = v[2];
+	out->s = s;
+	out->t = t;
 }
 
 /*
@@ -559,16 +535,14 @@ R_DrawSkyBox
 ==============
 */
 int	skytexorder[6] = {0,2,1,3,4,5};
+
 void R_DrawSkyBox (void)
 {
-	int		i;
+	int			i;
+	sky_vert_t	verts[6];
+	sky_vert_t	v0, v1, v2, v3;
+	mat4_t		sky_model;
 
-#if 0
-qglEnable (GL_BLEND);
-GL_TexEnv( GL_MODULATE );
-qglColor4f (1,1,1,0.5);
-qglDisable (GL_DEPTH_TEST);
-#endif
 	if (skyrotate)
 	{	// check for no sky at all
 		for (i=0 ; i<6 ; i++)
@@ -579,9 +553,25 @@ qglDisable (GL_DEPTH_TEST);
 			return;		// nothing visible
 	}
 
-qglPushMatrix ();
-qglTranslatef (r_origin[0], r_origin[1], r_origin[2]);
-qglRotatef (r_newrefdef.time * skyrotate, skyaxis[0], skyaxis[1], skyaxis[2]);
+	/* Build sky model matrix: translate to eye position, then optionally rotate */
+	Mat4_Identity (sky_model);
+	Mat4_Translate (sky_model, r_origin[0], r_origin[1], r_origin[2]);
+	if (skyrotate)
+		Mat4_RotateAxis (sky_model, r_newrefdef.time * skyrotate,
+		                 skyaxis[0], skyaxis[1], skyaxis[2]);
+
+	GL_UseShader (&sh_sky);
+	glUniformMatrix4fv (sh_sky.u_model, 1, GL_FALSE, sky_model);
+
+	/* Configure scratch VAO for sky_vert_t: pos(vec3) at offset 0, uv(vec2) at offset 12 */
+	glVertexArrayVertexBuffer (gl_scratch_vao, 0, gl_scratch_vbo, 0, sizeof(sky_vert_t));
+	glVertexArrayAttribFormat (gl_scratch_vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+	glVertexArrayAttribBinding (gl_scratch_vao, 0, 0);
+	glEnableVertexArrayAttrib (gl_scratch_vao, 0);
+	glVertexArrayAttribFormat (gl_scratch_vao, 1, 2, GL_FLOAT, GL_FALSE, 12);
+	glVertexArrayAttribBinding (gl_scratch_vao, 1, 0);
+	glEnableVertexArrayAttrib (gl_scratch_vao, 1);
+	glBindVertexArray (gl_scratch_vao);
 
 	for (i=0 ; i<6 ; i++)
 	{
@@ -597,22 +587,22 @@ qglRotatef (r_newrefdef.time * skyrotate, skyaxis[0], skyaxis[1], skyaxis[2]);
 		|| skymins[1][i] >= skymaxs[1][i])
 			continue;
 
-		GL_Bind (sky_images[skytexorder[i]]->texnum);
+		MakeSkyVec_Out (skymins[0][i], skymins[1][i], i, &v0);
+		MakeSkyVec_Out (skymins[0][i], skymaxs[1][i], i, &v1);
+		MakeSkyVec_Out (skymaxs[0][i], skymaxs[1][i], i, &v2);
+		MakeSkyVec_Out (skymaxs[0][i], skymins[1][i], i, &v3);
 
-		qglBegin (GL_QUADS);
-		MakeSkyVec (skymins[0][i], skymins[1][i], i);
-		MakeSkyVec (skymins[0][i], skymaxs[1][i], i);
-		MakeSkyVec (skymaxs[0][i], skymaxs[1][i], i);
-		MakeSkyVec (skymaxs[0][i], skymins[1][i], i);
-		qglEnd ();
+		/* Two triangles replacing GL_QUADS: (v0,v1,v2) + (v0,v2,v3) */
+		verts[0] = v0; verts[1] = v1; verts[2] = v2;
+		verts[3] = v0; verts[4] = v2; verts[5] = v3;
+
+		GL_UploadScratch (verts, 6 * sizeof(sky_vert_t));
+		glBindTextureUnit (0, sky_images[skytexorder[i]]->texnum);
+		glDrawArrays (GL_TRIANGLES, 0, 6);
 	}
-qglPopMatrix ();
-#if 0
-glDisable (GL_BLEND);
-glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
-glColor4f (1,1,1,0.5);
-glEnable (GL_DEPTH_TEST);
-#endif
+
+	/* Leave attrib 1 disabled; alias model code re-enables it pointing to binding 1 */
+	glDisableVertexArrayAttrib (gl_scratch_vao, 1);
 }
 
 
@@ -638,10 +628,7 @@ void R_SetSky (char *name, float rotate, vec3_t axis)
 		if (gl_skymip->value || skyrotate)
 			gl_picmip->value++;
 
-		if ( qglColorTableEXT && gl_ext_palettedtexture->value )
-			Com_sprintf (pathname, sizeof(pathname), "env/%s%s.pcx", skyname, suf[i]);
-		else
-			Com_sprintf (pathname, sizeof(pathname), "env/%s%s.tga", skyname, suf[i]);
+		Com_sprintf (pathname, sizeof(pathname), "env/%s%s.tga", skyname, suf[i]);
 
 		sky_images[i] = GL_FindImage (pathname, it_sky);
 		if (!sky_images[i])
@@ -650,13 +637,13 @@ void R_SetSky (char *name, float rotate, vec3_t axis)
 		if (gl_skymip->value || skyrotate)
 		{	// take less memory
 			gl_picmip->value--;
-			sky_min = 1.0/256;
-			sky_max = 255.0/256;
+			sky_min = 1.0f/256;
+			sky_max = 255.0f/256;
 		}
-		else	
+		else
 		{
-			sky_min = 1.0/512;
-			sky_max = 511.0/512;
+			sky_min = 1.0f/512;
+			sky_max = 511.0f/512;
 		}
 	}
 }

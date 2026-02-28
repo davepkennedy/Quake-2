@@ -8,7 +8,7 @@ of the License, or (at your option) any later version.
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 See the GNU General Public License for more details.
 
@@ -17,14 +17,36 @@ along with this program; if not, write to the Free Software
 Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 */
-// gl_mesh.c: triangle model functions
+
+/*
+** gl_mesh.c - OpenGL 4.5 Core Profile MD2 alias model rendering
+**
+** GL_BuildAliasVBOs  (called once from Mod_LoadAliasModel):
+**   Walks ofs_glcmds, flattens GL_TRIANGLE_STRIP/FAN to GL_TRIANGLES.
+**   Uploads per-flat-vertex UVs into alias_uv_vbo.
+**   Stores flat vertex count in alias_num_indices.
+**
+** GL_DrawAliasFrameLerp:
+**   CPU-lerps model vertices (GL_LerpVerts, unchanged).
+**   Expands to flat alias_pos_t array (vec3 pos + float light), one entry
+**   per flat triangle vertex.  Uploads to scratch VBO.  Configures scratch
+**   VAO with pos+light from VBO0 and UVs from alias_uv_vbo on VBO binding 1.
+**   Calls glDrawArrays(GL_TRIANGLES).
+**
+** R_DrawAliasModel:
+**   Handles lighting, entity transform, skin selection, blend state.
+**   Uses sh_alias for normal draws, sh_beam for power-suit shells.
+**   Left-hand weapon is mirrored by negating row 0 of the projection matrix
+**   and re-uploading the per-frame UBO.
+*/
 
 #include "gl_local.h"
+#include <stdlib.h>   /* malloc, free */
 
 /*
 =============================================================
 
-  ALIAS MODELS
+  NORMAL / SHADING TABLES
 
 =============================================================
 */
@@ -37,13 +59,12 @@ float	r_avertexnormals[NUMVERTEXNORMALS][3] = {
 
 typedef float vec4_t[4];
 
-static	vec4_t	s_lerped[MAX_VERTS];
-//static	vec3_t	lerped[MAX_VERTS];
+static	vec4_t	s_lerped[MAX_VERTS];	/* CPU-lerped model vertices (padded for SIMD) */
 
 vec3_t	shadevector;
 float	shadelight[3];
 
-// precalculated dot products for quantized angles
+/* precalculated dot products for quantized angles */
 #define SHADEDOT_QUANT 16
 float	r_avertexnormal_dots[SHADEDOT_QUANT][256] =
 #include "anormtab.h"
@@ -51,11 +72,27 @@ float	r_avertexnormal_dots[SHADEDOT_QUANT][256] =
 
 float	*shadedots = r_avertexnormal_dots[0];
 
+/* Upper bound on flat triangle vertices for any MD2 model.
+   MD2 max is 4096 triangles, so 4096*3 = 12288 flat verts. */
+#define ALIAS_MAX_FLAT	12288
+
+/* Static buffers to avoid large stack allocations in hot path */
+static alias_pos_t	s_alias_pos[ALIAS_MAX_FLAT];  /* draw-time expanded positions */
+static alias_pos_t	s_tmp_pos[MAX_VERTS];          /* one strip/fan of positions */
+static alias_uv_t	s_tmp_uv[MAX_VERTS];           /* one strip/fan of UVs (load time) */
+
+
+/*
+=============================================================
+
+  GL_LerpVerts  (unchanged from original)
+
+=============================================================
+*/
 void GL_LerpVerts( int nverts, dtrivertx_t *v, dtrivertx_t *ov, dtrivertx_t *verts, float *lerp, float move[3], float frontv[3], float backv[3] )
 {
 	int i;
 
-	//PMM -- added RF_SHELL_DOUBLE, RF_SHELL_HALF_DAM
 	if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE | RF_SHELL_DOUBLE | RF_SHELL_HALF_DAM) )
 	{
 		for (i=0 ; i < nverts; i++, v++, ov++, lerp+=4 )
@@ -64,7 +101,7 @@ void GL_LerpVerts( int nverts, dtrivertx_t *v, dtrivertx_t *ov, dtrivertx_t *ver
 
 			lerp[0] = move[0] + ov->v[0]*backv[0] + v->v[0]*frontv[0] + normal[0] * POWERSUIT_SCALE;
 			lerp[1] = move[1] + ov->v[1]*backv[1] + v->v[1]*frontv[1] + normal[1] * POWERSUIT_SCALE;
-			lerp[2] = move[2] + ov->v[2]*backv[2] + v->v[2]*frontv[2] + normal[2] * POWERSUIT_SCALE; 
+			lerp[2] = move[2] + ov->v[2]*backv[2] + v->v[2]*frontv[2] + normal[2] * POWERSUIT_SCALE;
 		}
 	}
 	else
@@ -76,299 +113,296 @@ void GL_LerpVerts( int nverts, dtrivertx_t *v, dtrivertx_t *ov, dtrivertx_t *ver
 			lerp[2] = move[2] + ov->v[2]*backv[2] + v->v[2]*frontv[2];
 		}
 	}
-
 }
+
+
+/*
+=============================================================
+
+  GL_BuildAliasVBOs
+
+  Called once from Mod_LoadAliasModel.  Walks ofs_glcmds and converts all
+  GL_TRIANGLE_STRIP and GL_TRIANGLE_FAN runs to flat GL_TRIANGLES.
+
+  Builds:
+    mod->alias_uv_vbo     - per-flat-vertex UV pairs (alias_uv_t, static)
+    mod->alias_num_indices - total flat vertex count (== triangle count * 3)
+    mod->alias_ibo         - not used (zero)
+
+=============================================================
+*/
+void GL_BuildAliasVBOs (model_t *mod)
+{
+	dmdl_t     *paliashdr = (dmdl_t *)mod->extradata;
+	int        *order;
+	int         count, n, i;
+	int         total_verts = 0;
+	alias_uv_t *uvbuf, *dst;
+
+	mod->alias_uv_vbo      = 0;
+	mod->alias_ibo         = 0;
+	mod->alias_num_indices = 0;
+
+	/* --- First pass: count flat vertices --- */
+	order = (int *)((byte *)paliashdr + paliashdr->ofs_glcmds);
+	while ((count = *order++) != 0)
+	{
+		n = (count < 0) ? -count : count;
+		if (n >= 3)
+			total_verts += (n - 2) * 3;
+		order += n * 3;
+	}
+
+	if (total_verts <= 0 || total_verts > ALIAS_MAX_FLAT)
+	{
+		ri.Con_Printf(PRINT_ALL, "GL_BuildAliasVBOs: %s bad vertex count %d\n",
+		              mod->name, total_verts);
+		return;
+	}
+
+	uvbuf = (alias_uv_t *)malloc(total_verts * sizeof(alias_uv_t));
+	if (!uvbuf)
+	{
+		ri.Con_Printf(PRINT_ALL, "GL_BuildAliasVBOs: out of memory\n");
+		return;
+	}
+
+	/* --- Second pass: expand strips/fans to flat triangles --- */
+	order = (int *)((byte *)paliashdr + paliashdr->ofs_glcmds);
+	dst   = uvbuf;
+
+	while ((count = *order++) != 0)
+	{
+		qboolean is_fan;
+
+		if (count < 0) { is_fan = true;  n = -count; }
+		else           { is_fan = false; n =  count; }
+
+		/* Read UVs for this run (each entry is s, t, vert_index) */
+		for (i = 0; i < n; i++)
+		{
+			s_tmp_uv[i].s = ((float *)order)[0];
+			s_tmp_uv[i].t = ((float *)order)[1];
+			order += 3;
+		}
+
+		/* Emit triangles preserving winding */
+		if (is_fan)
+		{
+			/* fan: (0,1,2), (0,2,3), ... */
+			for (i = 0; i < n - 2; i++)
+			{
+				*dst++ = s_tmp_uv[0];
+				*dst++ = s_tmp_uv[i + 1];
+				*dst++ = s_tmp_uv[i + 2];
+			}
+		}
+		else
+		{
+			/* strip: swap first two verts on odd triangles to preserve winding */
+			for (i = 0; i < n - 2; i++)
+			{
+				if (i & 1)
+				{
+					*dst++ = s_tmp_uv[i + 1];
+					*dst++ = s_tmp_uv[i];
+					*dst++ = s_tmp_uv[i + 2];
+				}
+				else
+				{
+					*dst++ = s_tmp_uv[i];
+					*dst++ = s_tmp_uv[i + 1];
+					*dst++ = s_tmp_uv[i + 2];
+				}
+			}
+		}
+	}
+
+	glCreateBuffers(1, &mod->alias_uv_vbo);
+	glNamedBufferData(mod->alias_uv_vbo,
+	                  (GLsizeiptr)(total_verts * (int)sizeof(alias_uv_t)),
+	                  uvbuf,
+	                  GL_STATIC_DRAW);
+
+	free(uvbuf);
+
+	mod->alias_num_indices = total_verts;
+}
+
 
 /*
 =============
 GL_DrawAliasFrameLerp
 
-interpolates between two frames and origins
-FIXME: batch lerp all vertexes
+Expands CPU-lerped vertices to flat GL_TRIANGLES order matching the UV VBO
+built at load time, uploads to the scratch VBO, configures the scratch VAO,
+and calls glDrawArrays.
 =============
 */
-void GL_DrawAliasFrameLerp (dmdl_t *paliashdr, float backlerp)
+static void GL_DrawAliasFrameLerp (dmdl_t *paliashdr, float backlerp)
 {
-	float 	l;
 	daliasframe_t	*frame, *oldframe;
-	dtrivertx_t	*v, *ov, *verts;
-	int		*order;
-	int		count;
-	float	frontlerp;
-	float	alpha;
-	vec3_t	move, delta, vectors[3];
-	vec3_t	frontv, backv;
-	int		i;
-	int		index_xyz;
-	float	*lerp;
+	dtrivertx_t		*v, *ov, *verts;
+	int				*order;
+	float			 frontlerp;
+	vec3_t			 move, delta, vectors[3];
+	vec3_t			 frontv, backv;
+	int				 i, count, n;
+	qboolean		 is_fan, is_shell;
+	float			 light[MAX_VERTS];   /* per-model-vertex light scalar */
+	alias_pos_t		*dst;
+	int				 total;
 
-	frame = (daliasframe_t *)((byte *)paliashdr + paliashdr->ofs_frames 
+	frame = (daliasframe_t *)((byte *)paliashdr + paliashdr->ofs_frames
 		+ currententity->frame * paliashdr->framesize);
 	verts = v = frame->verts;
 
-	oldframe = (daliasframe_t *)((byte *)paliashdr + paliashdr->ofs_frames 
+	oldframe = (daliasframe_t *)((byte *)paliashdr + paliashdr->ofs_frames
 		+ currententity->oldframe * paliashdr->framesize);
 	ov = oldframe->verts;
 
+	frontlerp = 1.0f - backlerp;
+
+	/* Delta translation between frames */
+	VectorSubtract(currententity->oldorigin, currententity->origin, delta);
+	AngleVectors(currententity->angles, vectors[0], vectors[1], vectors[2]);
+
+	move[0] =  DotProduct(delta, vectors[0]);   /* forward */
+	move[1] = -DotProduct(delta, vectors[1]);   /* left    */
+	move[2] =  DotProduct(delta, vectors[2]);   /* up      */
+
+	VectorAdd(move, oldframe->translate, move);
+
+	for (i = 0; i < 3; i++)
+	{
+		move[i]   = backlerp  * move[i]              + frontlerp * frame->translate[i];
+		frontv[i] = frontlerp * frame->scale[i];
+		backv[i]  = backlerp  * oldframe->scale[i];
+	}
+
+	GL_LerpVerts(paliashdr->num_xyz, v, ov, verts, s_lerped[0], move, frontv, backv);
+
+	is_shell = (currententity->flags & (RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE |
+	                                    RF_SHELL_DOUBLE | RF_SHELL_HALF_DAM)) != 0;
+
+	/* Build per-model-vertex light table */
+	for (i = 0; i < paliashdr->num_xyz; i++)
+		light[i] = shadedots[verts[i].lightnormalindex];
+
+	/* --- Expand glcmds to flat GL_TRIANGLES in s_alias_pos --- */
 	order = (int *)((byte *)paliashdr + paliashdr->ofs_glcmds);
+	dst   = s_alias_pos;
+	total = 0;
 
-//	glTranslatef (frame->translate[0], frame->translate[1], frame->translate[2]);
-//	glScalef (frame->scale[0], frame->scale[1], frame->scale[2]);
-
-	if (currententity->flags & RF_TRANSLUCENT)
-		alpha = currententity->alpha;
-	else
-		alpha = 1.0;
-
-	// PMM - added double shell
-	if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE | RF_SHELL_DOUBLE | RF_SHELL_HALF_DAM) )
-		qglDisable( GL_TEXTURE_2D );
-
-	frontlerp = 1.0 - backlerp;
-
-	// move should be the delta back to the previous frame * backlerp
-	VectorSubtract (currententity->oldorigin, currententity->origin, delta);
-	AngleVectors (currententity->angles, vectors[0], vectors[1], vectors[2]);
-
-	move[0] = DotProduct (delta, vectors[0]);	// forward
-	move[1] = -DotProduct (delta, vectors[1]);	// left
-	move[2] = DotProduct (delta, vectors[2]);	// up
-
-	VectorAdd (move, oldframe->translate, move);
-
-	for (i=0 ; i<3 ; i++)
+	while ((count = *order++) != 0)
 	{
-		move[i] = backlerp*move[i] + frontlerp*frame->translate[i];
-	}
+		if (count < 0) { is_fan = true;  n = -count; }
+		else           { is_fan = false; n =  count;  }
 
-	for (i=0 ; i<3 ; i++)
-	{
-		frontv[i] = frontlerp*frame->scale[i];
-		backv[i] = backlerp*oldframe->scale[i];
-	}
-
-	lerp = s_lerped[0];
-
-	GL_LerpVerts( paliashdr->num_xyz, v, ov, verts, lerp, move, frontv, backv );
-
-	if ( gl_vertex_arrays->value )
-	{
-		float colorArray[MAX_VERTS*4];
-
-		qglEnableClientState( GL_VERTEX_ARRAY );
-		qglVertexPointer( 3, GL_FLOAT, 16, s_lerped );	// padded for SIMD
-
-//		if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE ) )
-		// PMM - added double damage shell
-		if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE | RF_SHELL_DOUBLE | RF_SHELL_HALF_DAM) )
+		/* Collect this strip/fan into temp array */
+		for (i = 0; i < n; i++)
 		{
-			qglColor4f( shadelight[0], shadelight[1], shadelight[2], alpha );
-		}
-		else
-		{
-			qglEnableClientState( GL_COLOR_ARRAY );
-			qglColorPointer( 3, GL_FLOAT, 0, colorArray );
-
-			//
-			// pre light everything
-			//
-			for ( i = 0; i < paliashdr->num_xyz; i++ )
-			{
-				float l = shadedots[verts[i].lightnormalindex];
-
-				colorArray[i*3+0] = l * shadelight[0];
-				colorArray[i*3+1] = l * shadelight[1];
-				colorArray[i*3+2] = l * shadelight[2];
-			}
-		}
-
-		if ( qglLockArraysEXT != 0 )
-			qglLockArraysEXT( 0, paliashdr->num_xyz );
-
-		while (1)
-		{
-			// get the vertex count and primitive type
-			count = *order++;
-			if (!count)
-				break;		// done
-			if (count < 0)
-			{
-				count = -count;
-				qglBegin (GL_TRIANGLE_FAN);
-			}
-			else
-			{
-				qglBegin (GL_TRIANGLE_STRIP);
-			}
-
-			// PMM - added double damage shell
-			if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE | RF_SHELL_DOUBLE | RF_SHELL_HALF_DAM) )
-			{
-				do
-				{
-					index_xyz = order[2];
-					order += 3;
-
-					qglVertex3fv( s_lerped[index_xyz] );
-
-				} while (--count);
-			}
-			else
-			{
-				do
-				{
-					// texture coordinates come from the draw list
-					qglTexCoord2f (((float *)order)[0], ((float *)order)[1]);
-					index_xyz = order[2];
-
-					order += 3;
-
-					// normals and vertexes come from the frame list
-//					l = shadedots[verts[index_xyz].lightnormalindex];
-					
-//					qglColor4f (l* shadelight[0], l*shadelight[1], l*shadelight[2], alpha);
-					qglArrayElement( index_xyz );
-
-				} while (--count);
-			}
-			qglEnd ();
-		}
-
-		if ( qglUnlockArraysEXT != 0 )
-			qglUnlockArraysEXT();
-	}
-	else
-	{
-		while (1)
-		{
-			// get the vertex count and primitive type
-			count = *order++;
-			if (!count)
-				break;		// done
-			if (count < 0)
-			{
-				count = -count;
-				qglBegin (GL_TRIANGLE_FAN);
-			}
-			else
-			{
-				qglBegin (GL_TRIANGLE_STRIP);
-			}
-
-			if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE ) )
-			{
-				do
-				{
-					index_xyz = order[2];
-					order += 3;
-
-					qglColor4f( shadelight[0], shadelight[1], shadelight[2], alpha);
-					qglVertex3fv (s_lerped[index_xyz]);
-
-				} while (--count);
-			}
-			else
-			{
-				do
-				{
-					// texture coordinates come from the draw list
-					qglTexCoord2f (((float *)order)[0], ((float *)order)[1]);
-					index_xyz = order[2];
-					order += 3;
-
-					// normals and vertexes come from the frame list
-					l = shadedots[verts[index_xyz].lightnormalindex];
-					
-					qglColor4f (l* shadelight[0], l*shadelight[1], l*shadelight[2], alpha);
-					qglVertex3fv (s_lerped[index_xyz]);
-				} while (--count);
-			}
-
-			qglEnd ();
-		}
-	}
-
-//	if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE ) )
-	// PMM - added double damage shell
-	if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_GREEN | RF_SHELL_BLUE | RF_SHELL_DOUBLE | RF_SHELL_HALF_DAM) )
-		qglEnable( GL_TEXTURE_2D );
-}
-
-
-#if 1
-/*
-=============
-GL_DrawAliasShadow
-=============
-*/
-extern	vec3_t			lightspot;
-
-void GL_DrawAliasShadow (dmdl_t *paliashdr, int posenum)
-{
-	dtrivertx_t	*verts;
-	int		*order;
-	vec3_t	point;
-	float	height, lheight;
-	int		count;
-	daliasframe_t	*frame;
-
-	lheight = currententity->origin[2] - lightspot[2];
-
-	frame = (daliasframe_t *)((byte *)paliashdr + paliashdr->ofs_frames 
-		+ currententity->frame * paliashdr->framesize);
-	verts = frame->verts;
-
-	height = 0;
-
-	order = (int *)((byte *)paliashdr + paliashdr->ofs_glcmds);
-
-	height = -lheight + 1.0;
-
-	while (1)
-	{
-		// get the vertex count and primitive type
-		count = *order++;
-		if (!count)
-			break;		// done
-		if (count < 0)
-		{
-			count = -count;
-			qglBegin (GL_TRIANGLE_FAN);
-		}
-		else
-			qglBegin (GL_TRIANGLE_STRIP);
-
-		do
-		{
-			// normals and vertexes come from the frame list
-/*
-			point[0] = verts[order[2]].v[0] * frame->scale[0] + frame->translate[0];
-			point[1] = verts[order[2]].v[1] * frame->scale[1] + frame->translate[1];
-			point[2] = verts[order[2]].v[2] * frame->scale[2] + frame->translate[2];
-*/
-
-			memcpy( point, s_lerped[order[2]], sizeof( point )  );
-
-			point[0] -= shadevector[0]*(point[2]+lheight);
-			point[1] -= shadevector[1]*(point[2]+lheight);
-			point[2] = height;
-//			height -= 0.001;
-			qglVertex3fv (point);
-
+			int vi = order[2];
+			s_tmp_pos[i].x     = s_lerped[vi][0];
+			s_tmp_pos[i].y     = s_lerped[vi][1];
+			s_tmp_pos[i].z     = s_lerped[vi][2];
+			s_tmp_pos[i].light = light[vi];
 			order += 3;
+		}
 
-//			verts++;
+		/* Emit triangles matching winding from GL_BuildAliasVBOs */
+		if (is_fan)
+		{
+			for (i = 0; i < n - 2; i++)
+			{
+				*dst++ = s_tmp_pos[0];
+				*dst++ = s_tmp_pos[i + 1];
+				*dst++ = s_tmp_pos[i + 2];
+			}
+		}
+		else
+		{
+			for (i = 0; i < n - 2; i++)
+			{
+				if (i & 1)
+				{
+					*dst++ = s_tmp_pos[i + 1];
+					*dst++ = s_tmp_pos[i];
+					*dst++ = s_tmp_pos[i + 2];
+				}
+				else
+				{
+					*dst++ = s_tmp_pos[i];
+					*dst++ = s_tmp_pos[i + 1];
+					*dst++ = s_tmp_pos[i + 2];
+				}
+			}
+		}
+		total += (n - 2) * 3;
+	}
 
-		} while (--count);
+	/* One-shot diagnostic: verify per-vertex light values */
+	{
+		static int s_lerp_diag_done = 0;
+		if (!s_lerp_diag_done && total > 0)
+		{
+			s_lerp_diag_done = 1;
+			ri.Con_Printf(PRINT_ALL,
+			    "GL_DrawAliasFrameLerp: total=%d "
+			    "v[0].light=%.3f pos=(%.1f,%.1f,%.1f)\n",
+			    total,
+			    s_alias_pos[0].light,
+			    s_alias_pos[0].x, s_alias_pos[0].y, s_alias_pos[0].z);
+		}
+	}
 
-		qglEnd ();
-	}	
+	/* Upload positions to scratch VBO */
+	GL_UploadScratch(s_alias_pos, total * (int)sizeof(alias_pos_t));
+
+	/* --- Configure scratch VAO for alias model layout ---
+	**
+	** Binding 0: scratch VBO, stride = sizeof(alias_pos_t) = 16
+	**   attrib 0: vec3  pos   at offset  0
+	**   attrib 2: float light at offset 12
+	**
+	** Binding 1: alias_uv_vbo, stride = sizeof(alias_uv_t) = 8
+	**   attrib 1: vec2 uv at offset 0
+	*/
+
+	/* Binding 0 — dynamic positions */
+	glVertexArrayVertexBuffer(gl_scratch_vao, 0, gl_scratch_vbo, 0,
+	                          (GLsizei)sizeof(alias_pos_t));
+
+	glEnableVertexArrayAttrib(gl_scratch_vao, 0);
+	glVertexArrayAttribFormat(gl_scratch_vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+	glVertexArrayAttribBinding(gl_scratch_vao, 0, 0);
+
+	if (!is_shell)
+	{
+		/* Attrib 2: float light (sh_alias uses a_light at location 2) */
+		glEnableVertexArrayAttrib(gl_scratch_vao, 2);
+		glVertexArrayAttribFormat(gl_scratch_vao, 2, 1, GL_FLOAT, GL_FALSE, 12);
+		glVertexArrayAttribBinding(gl_scratch_vao, 2, 0);
+
+		/* Binding 1 — static UV from model */
+		glVertexArrayVertexBuffer(gl_scratch_vao, 1, currentmodel->alias_uv_vbo, 0,
+		                          (GLsizei)sizeof(alias_uv_t));
+		glEnableVertexArrayAttrib(gl_scratch_vao, 1);
+		glVertexArrayAttribFormat(gl_scratch_vao, 1, 2, GL_FLOAT, GL_FALSE, 0);
+		glVertexArrayAttribBinding(gl_scratch_vao, 1, 1);
+	}
+
+	glBindVertexArray(gl_scratch_vao);
+	glDrawArrays(GL_TRIANGLES, 0, total);
+
+	/* Disable attribs 1 and 2 so they don't bleed into subsequent draws */
+	glDisableVertexArrayAttrib(gl_scratch_vao, 1);
+	glDisableVertexArrayAttrib(gl_scratch_vao, 2);
 }
 
-#endif
 
 /*
-** R_CullAliasModel
+** R_CullAliasModel  (unchanged — no deprecated GL)
 */
 static qboolean R_CullAliasModel( vec3_t bbox[8], entity_t *e )
 {
@@ -384,22 +418,22 @@ static qboolean R_CullAliasModel( vec3_t bbox[8], entity_t *e )
 
 	if ( ( e->frame >= paliashdr->num_frames ) || ( e->frame < 0 ) )
 	{
-		ri.Con_Printf (PRINT_ALL, "R_CullAliasModel %s: no such frame %d\n", 
+		ri.Con_Printf (PRINT_ALL, "R_CullAliasModel %s: no such frame %d\n",
 			currentmodel->name, e->frame);
 		e->frame = 0;
 	}
 	if ( ( e->oldframe >= paliashdr->num_frames ) || ( e->oldframe < 0 ) )
 	{
-		ri.Con_Printf (PRINT_ALL, "R_CullAliasModel %s: no such oldframe %d\n", 
+		ri.Con_Printf (PRINT_ALL, "R_CullAliasModel %s: no such oldframe %d\n",
 			currentmodel->name, e->oldframe);
 		e->oldframe = 0;
 	}
 
-	pframe = ( daliasframe_t * ) ( ( byte * ) paliashdr + 
+	pframe = ( daliasframe_t * ) ( ( byte * ) paliashdr +
 		                              paliashdr->ofs_frames +
 									  e->frame * paliashdr->framesize);
 
-	poldframe = ( daliasframe_t * ) ( ( byte * ) paliashdr + 
+	poldframe = ( daliasframe_t * ) ( ( byte * ) paliashdr +
 		                              paliashdr->ofs_frames +
 									  e->oldframe * paliashdr->framesize);
 
@@ -513,7 +547,6 @@ static qboolean R_CullAliasModel( vec3_t bbox[8], entity_t *e )
 /*
 =================
 R_DrawAliasModel
-
 =================
 */
 void R_DrawAliasModel (entity_t *e)
@@ -523,6 +556,9 @@ void R_DrawAliasModel (entity_t *e)
 	float		an;
 	vec3_t		bbox[8];
 	image_t		*skin;
+	float		alpha;
+	qboolean	is_shell;
+	mat4_t		flipped_proj;
 
 	if ( !( e->flags & RF_WEAPONMODEL ) )
 	{
@@ -538,302 +574,276 @@ void R_DrawAliasModel (entity_t *e)
 
 	paliashdr = (dmdl_t *)currentmodel->extradata;
 
-	//
-	// get lighting information
-	//
-	// PMM - rewrote, reordered to handle new shells & mixing
-	//
-	if ( currententity->flags & ( RF_SHELL_HALF_DAM | RF_SHELL_GREEN | RF_SHELL_RED | RF_SHELL_BLUE | RF_SHELL_DOUBLE ) )
-	{
-		// PMM -special case for godmode
-		if ( (currententity->flags & RF_SHELL_RED) &&
-			(currententity->flags & RF_SHELL_BLUE) &&
-			(currententity->flags & RF_SHELL_GREEN) )
-		{
-			for (i=0 ; i<3 ; i++)
-				shadelight[i] = 1.0;
-		}
-		else if ( currententity->flags & ( RF_SHELL_RED | RF_SHELL_BLUE | RF_SHELL_DOUBLE ) )
-		{
-			VectorClear (shadelight);
+	/* Skip models that failed VBO build (e.g. degenerate glcmds) */
+	if (!currentmodel->alias_uv_vbo || !currentmodel->alias_num_indices)
+		return;
 
-			if ( currententity->flags & RF_SHELL_RED )
+	/*
+	** Determine shell state early — used throughout
+	*/
+	is_shell = (e->flags & (RF_SHELL_HALF_DAM | RF_SHELL_GREEN | RF_SHELL_RED |
+	                        RF_SHELL_BLUE | RF_SHELL_DOUBLE)) != 0;
+
+	/*
+	** ---- Lighting ----
+	*/
+	if (is_shell)
+	{
+		VectorClear(shadelight);
+
+		if ( (e->flags & RF_SHELL_RED) &&
+		     (e->flags & RF_SHELL_BLUE) &&
+		     (e->flags & RF_SHELL_GREEN) )
+		{
+			for (i = 0; i < 3; i++)
+				shadelight[i] = 1.0f;
+		}
+		else if ( e->flags & ( RF_SHELL_RED | RF_SHELL_BLUE | RF_SHELL_DOUBLE ) )
+		{
+			if ( e->flags & RF_SHELL_RED )
 			{
-				shadelight[0] = 1.0;
-				if (currententity->flags & (RF_SHELL_BLUE|RF_SHELL_DOUBLE) )
-					shadelight[2] = 1.0;
+				shadelight[0] = 1.0f;
+				if ( e->flags & (RF_SHELL_BLUE | RF_SHELL_DOUBLE) )
+					shadelight[2] = 1.0f;
 			}
-			else if ( currententity->flags & RF_SHELL_BLUE )
+			else if ( e->flags & RF_SHELL_BLUE )
 			{
-				if ( currententity->flags & RF_SHELL_DOUBLE )
+				if ( e->flags & RF_SHELL_DOUBLE )
 				{
-					shadelight[1] = 1.0;
-					shadelight[2] = 1.0;
+					shadelight[1] = 1.0f;
+					shadelight[2] = 1.0f;
 				}
 				else
 				{
-					shadelight[2] = 1.0;
+					shadelight[2] = 1.0f;
 				}
 			}
-			else if ( currententity->flags & RF_SHELL_DOUBLE )
+			else if ( e->flags & RF_SHELL_DOUBLE )
 			{
-				shadelight[0] = 0.9;
-				shadelight[1] = 0.7;
+				shadelight[0] = 0.9f;
+				shadelight[1] = 0.7f;
 			}
 		}
-		else if ( currententity->flags & ( RF_SHELL_HALF_DAM | RF_SHELL_GREEN ) )
+		else if ( e->flags & ( RF_SHELL_HALF_DAM | RF_SHELL_GREEN ) )
 		{
-			VectorClear (shadelight);
-			// PMM - new colors
-			if ( currententity->flags & RF_SHELL_HALF_DAM )
+			if ( e->flags & RF_SHELL_HALF_DAM )
 			{
-				shadelight[0] = 0.56;
-				shadelight[1] = 0.59;
-				shadelight[2] = 0.45;
+				shadelight[0] = 0.56f;
+				shadelight[1] = 0.59f;
+				shadelight[2] = 0.45f;
 			}
-			if ( currententity->flags & RF_SHELL_GREEN )
+			if ( e->flags & RF_SHELL_GREEN )
 			{
-				shadelight[1] = 1.0;
+				shadelight[1] = 1.0f;
 			}
 		}
 	}
-			//PMM - ok, now flatten these down to range from 0 to 1.0.
-	//		max_shell_val = max(shadelight[0], max(shadelight[1], shadelight[2]));
-	//		if (max_shell_val > 0)
-	//		{
-	//			for (i=0; i<3; i++)
-	//			{
-	//				shadelight[i] = shadelight[i] / max_shell_val;
-	//			}
-	//		}
-	// pmm
-	else if ( currententity->flags & RF_FULLBRIGHT )
+	else if ( e->flags & RF_FULLBRIGHT )
 	{
-		for (i=0 ; i<3 ; i++)
-			shadelight[i] = 1.0;
+		for (i = 0; i < 3; i++)
+			shadelight[i] = 1.0f;
 	}
 	else
 	{
-		R_LightPoint (currententity->origin, shadelight);
+		R_LightPoint(e->origin, shadelight);
 
-		// player lighting hack for communication back to server
-		// big hack!
-		if ( currententity->flags & RF_WEAPONMODEL )
+		/* Player lighting hack for server feedback */
+		if ( e->flags & RF_WEAPONMODEL )
 		{
-			// pick the greatest component, which should be the same
-			// as the mono value returned by software
 			if (shadelight[0] > shadelight[1])
-			{
-				if (shadelight[0] > shadelight[2])
-					r_lightlevel->value = 150*shadelight[0];
-				else
-					r_lightlevel->value = 150*shadelight[2];
-			}
+				r_lightlevel->value = (shadelight[0] > shadelight[2]) ?
+				    150.0f * shadelight[0] : 150.0f * shadelight[2];
 			else
-			{
-				if (shadelight[1] > shadelight[2])
-					r_lightlevel->value = 150*shadelight[1];
-				else
-					r_lightlevel->value = 150*shadelight[2];
-			}
-
+				r_lightlevel->value = (shadelight[1] > shadelight[2]) ?
+				    150.0f * shadelight[1] : 150.0f * shadelight[2];
 		}
-		
+
 		if ( gl_monolightmap->string[0] != '0' )
 		{
 			float s = shadelight[0];
-
-			if ( s < shadelight[1] )
-				s = shadelight[1];
-			if ( s < shadelight[2] )
-				s = shadelight[2];
-
-			shadelight[0] = s;
-			shadelight[1] = s;
-			shadelight[2] = s;
+			if (s < shadelight[1]) s = shadelight[1];
+			if (s < shadelight[2]) s = shadelight[2];
+			shadelight[0] = shadelight[1] = shadelight[2] = s;
 		}
 	}
 
-	if ( currententity->flags & RF_MINLIGHT )
+	if ( e->flags & RF_MINLIGHT )
 	{
-		for (i=0 ; i<3 ; i++)
-			if (shadelight[i] > 0.1)
-				break;
+		for (i = 0; i < 3; i++)
+			if (shadelight[i] > 0.1f) break;
 		if (i == 3)
-		{
-			shadelight[0] = 0.1;
-			shadelight[1] = 0.1;
-			shadelight[2] = 0.1;
-		}
+			shadelight[0] = shadelight[1] = shadelight[2] = 0.1f;
 	}
 
-	if ( currententity->flags & RF_GLOW )
-	{	// bonus items will pulse with time
-		float	scale;
-		float	min;
-
-		scale = 0.1 * sin(r_newrefdef.time*7);
-		for (i=0 ; i<3 ; i++)
-		{
-			min = shadelight[i] * 0.8;
-			shadelight[i] += scale;
-			if (shadelight[i] < min)
-				shadelight[i] = min;
-		}
-	}
-
-// =================
-// PGM	ir goggles color override
-	if ( r_newrefdef.rdflags & RDF_IRGOGGLES && currententity->flags & RF_IR_VISIBLE)
+	if ( e->flags & RF_GLOW )
 	{
-		shadelight[0] = 1.0;
-		shadelight[1] = 0.0;
-		shadelight[2] = 0.0;
+		float scale = 0.1f * (float)sin(r_newrefdef.time * 7.0);
+		for (i = 0; i < 3; i++)
+		{
+			float mn = shadelight[i] * 0.8f;
+			shadelight[i] += scale;
+			if (shadelight[i] < mn)
+				shadelight[i] = mn;
+		}
 	}
-// PGM	
-// =================
 
-	shadedots = r_avertexnormal_dots[((int)(currententity->angles[1] * (SHADEDOT_QUANT / 360.0))) & (SHADEDOT_QUANT - 1)];
-	
-	an = currententity->angles[1]/180*M_PI;
-	shadevector[0] = cos(-an);
-	shadevector[1] = sin(-an);
-	shadevector[2] = 1;
-	VectorNormalize (shadevector);
+	/* IR goggles */
+	if ( (r_newrefdef.rdflags & RDF_IRGOGGLES) && (e->flags & RF_IR_VISIBLE) )
+	{
+		shadelight[0] = 1.0f;
+		shadelight[1] = 0.0f;
+		shadelight[2] = 0.0f;
+	}
 
-	//
-	// locate the proper data
-	//
+	shadedots = r_avertexnormal_dots[
+		((int)(e->angles[1] * (SHADEDOT_QUANT / 360.0f))) & (SHADEDOT_QUANT - 1)];
+
+	an = e->angles[1] / 180.0f * (float)M_PI;
+	shadevector[0] = (float)cos(-an);
+	shadevector[1] = (float)sin(-an);
+	shadevector[2] = 1.0f;
+	VectorNormalize(shadevector);
 
 	c_alias_polys += paliashdr->num_tris;
 
-	//
-	// draw all the triangles
-	//
-	if (currententity->flags & RF_DEPTHHACK) // hack the depth range to prevent view model from poking into walls
-		qglDepthRange (gldepthmin, gldepthmin + 0.3*(gldepthmax-gldepthmin));
+	/*
+	** ---- Depth hack for view models ----
+	*/
+	if (e->flags & RF_DEPTHHACK)
+		qglDepthRange(gldepthmin, gldepthmin + 0.3f * (gldepthmax - gldepthmin));
 
-	if ( ( currententity->flags & RF_WEAPONMODEL ) && ( r_lefthand->value == 1.0F ) )
+	/*
+	** ---- Left-hand weapon: mirror projection matrix ----
+	**
+	** The original flipped X with glScalef(-1,1,1) on the projection stack.
+	** In Core Profile we replicate this by negating row 0 of the projection
+	** matrix (indices [0],[4],[8],[12] in column-major layout) and
+	** re-uploading the per-frame UBO.
+	*/
+	if ( (e->flags & RF_WEAPONMODEL) && (r_lefthand->value == 1.0f) )
 	{
-		extern void MYgluPerspective( GLdouble fovy, GLdouble aspect, GLdouble zNear, GLdouble zFar );
-
-		qglMatrixMode( GL_PROJECTION );
-		qglPushMatrix();
-		qglLoadIdentity();
-		qglScalef( -1, 1, 1 );
-	    MYgluPerspective( r_newrefdef.fov_y, ( float ) r_newrefdef.width / r_newrefdef.height,  4,  4096);
-		qglMatrixMode( GL_MODELVIEW );
-
-		qglCullFace( GL_BACK );
+		Mat4_Copy(flipped_proj, r_proj_matrix);
+		flipped_proj[0]  = -flipped_proj[0];
+		flipped_proj[4]  = -flipped_proj[4];
+		flipped_proj[8]  = -flipped_proj[8];
+		flipped_proj[12] = -flipped_proj[12];
+		GL_UpdatePerFrameUBO(flipped_proj, r_world_matrix, r_origin,
+		                     r_newrefdef.time, gl_modulate->value);
+		qglCullFace(GL_BACK);
 	}
 
-    qglPushMatrix ();
-	e->angles[PITCH] = -e->angles[PITCH];	// sigh.
-	R_RotateForEntity (e);
-	e->angles[PITCH] = -e->angles[PITCH];	// sigh.
+	/*
+	** ---- Alpha ----
+	*/
+	alpha = (e->flags & RF_TRANSLUCENT) ? e->alpha : 1.0f;
 
-	// select skin
-	if (currententity->skin)
-		skin = currententity->skin;	// custom player skin
+	if ((e->flags & RF_TRANSLUCENT) || is_shell)
+		qglEnable(GL_BLEND);
+
+	/*
+	** ---- Validate frame indices ----
+	*/
+	if ((e->frame >= paliashdr->num_frames) || (e->frame < 0))
+	{
+		ri.Con_Printf(PRINT_ALL, "R_DrawAliasModel %s: no such frame %d\n",
+			currentmodel->name, e->frame);
+		e->frame = e->oldframe = 0;
+	}
+	if ((e->oldframe >= paliashdr->num_frames) || (e->oldframe < 0))
+	{
+		ri.Con_Printf(PRINT_ALL, "R_DrawAliasModel %s: no such oldframe %d\n",
+			currentmodel->name, e->oldframe);
+		e->frame = e->oldframe = 0;
+	}
+
+	if (!r_lerpmodels->value)
+		e->backlerp = 0;
+
+	/*
+	** ---- Shader setup and entity transform ----
+	**
+	** Pitch is negated before R_RotateForEntity for Quake bug compatibility.
+	*/
+	e->angles[PITCH] = -e->angles[PITCH];
+
+	if (is_shell)
+	{
+		/* Shells: solid color geometry, no texture — use sh_beam */
+		GL_UseShader(&sh_beam);
+		R_RotateForEntity(e);
+		if (sh_beam.u_color >= 0)
+			glUniform4f(sh_beam.u_color,
+			            shadelight[0], shadelight[1], shadelight[2], alpha);
+	}
 	else
 	{
-		if (currententity->skinnum >= MAX_MD2SKINS)
-			skin = currentmodel->skins[0];
+		GL_UseShader(&sh_alias);
+		R_RotateForEntity(e);
+
+		/* Skin selection */
+		if (e->skin)
+		{
+			skin = e->skin;
+		}
 		else
 		{
-			skin = currentmodel->skins[currententity->skinnum];
-			if (!skin)
+			if (e->skinnum >= MAX_MD2SKINS)
 				skin = currentmodel->skins[0];
+			else
+			{
+				skin = currentmodel->skins[e->skinnum];
+				if (!skin)
+					skin = currentmodel->skins[0];
+			}
+		}
+		if (!skin)
+			skin = r_notexture;
+
+		glBindTextureUnit(0, (GLuint)skin->texnum);
+
+		if (sh_alias.u_shadecolor >= 0)
+			glUniform3f(sh_alias.u_shadecolor,
+			            shadelight[0], shadelight[1], shadelight[2]);
+		if (sh_alias.u_alpha >= 0)
+			glUniform1f(sh_alias.u_alpha, alpha);
+	}
+
+	/*
+	** ---- Draw ----
+	*/
+	/* One-shot diagnostic: show lighting/texture state for first alias model draw */
+	{
+		static int s_alias_diag_done = 0;
+		if (!s_alias_diag_done && !is_shell)
+		{
+			s_alias_diag_done = 1;
+			ri.Con_Printf(PRINT_ALL,
+			    "R_DrawAliasModel diag: shadelight=(%.2f,%.2f,%.2f) "
+			    "texnum=%d uvvbo=%u model=%s\n",
+			    shadelight[0], shadelight[1], shadelight[2],
+			    skin ? skin->texnum : -1,
+			    currentmodel->alias_uv_vbo,
+			    currentmodel->name);
 		}
 	}
-	if (!skin)
-		skin = r_notexture;	// fallback...
-	GL_Bind(skin->texnum);
+	GL_DrawAliasFrameLerp(paliashdr, e->backlerp);
 
-	// draw it
+	e->angles[PITCH] = -e->angles[PITCH];   /* restore pitch */
 
-	qglShadeModel (GL_SMOOTH);
+	/*
+	** ---- Cleanup ----
+	*/
+	if ((e->flags & RF_TRANSLUCENT) || is_shell)
+		qglDisable(GL_BLEND);
 
-	GL_TexEnv( GL_MODULATE );
-	if ( currententity->flags & RF_TRANSLUCENT )
+	/* Restore projection and cull face for left-hand weapon */
+	if ( (e->flags & RF_WEAPONMODEL) && (r_lefthand->value == 1.0f) )
 	{
-		qglEnable (GL_BLEND);
+		GL_UpdatePerFrameUBO(r_proj_matrix, r_world_matrix, r_origin,
+		                     r_newrefdef.time, gl_modulate->value);
+		qglCullFace(GL_FRONT);
 	}
 
-
-	if ( (currententity->frame >= paliashdr->num_frames) 
-		|| (currententity->frame < 0) )
-	{
-		ri.Con_Printf (PRINT_ALL, "R_DrawAliasModel %s: no such frame %d\n",
-			currentmodel->name, currententity->frame);
-		currententity->frame = 0;
-		currententity->oldframe = 0;
-	}
-
-	if ( (currententity->oldframe >= paliashdr->num_frames)
-		|| (currententity->oldframe < 0))
-	{
-		ri.Con_Printf (PRINT_ALL, "R_DrawAliasModel %s: no such oldframe %d\n",
-			currentmodel->name, currententity->oldframe);
-		currententity->frame = 0;
-		currententity->oldframe = 0;
-	}
-
-	if ( !r_lerpmodels->value )
-		currententity->backlerp = 0;
-	GL_DrawAliasFrameLerp (paliashdr, currententity->backlerp);
-
-	GL_TexEnv( GL_REPLACE );
-	qglShadeModel (GL_FLAT);
-
-	qglPopMatrix ();
-
-#if 0
-	qglDisable( GL_CULL_FACE );
-	qglPolygonMode( GL_FRONT_AND_BACK, GL_LINE );
-	qglDisable( GL_TEXTURE_2D );
-	qglBegin( GL_TRIANGLE_STRIP );
-	for ( i = 0; i < 8; i++ )
-	{
-		qglVertex3fv( bbox[i] );
-	}
-	qglEnd();
-	qglEnable( GL_TEXTURE_2D );
-	qglPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
-	qglEnable( GL_CULL_FACE );
-#endif
-
-	if ( ( currententity->flags & RF_WEAPONMODEL ) && ( r_lefthand->value == 1.0F ) )
-	{
-		qglMatrixMode( GL_PROJECTION );
-		qglPopMatrix();
-		qglMatrixMode( GL_MODELVIEW );
-		qglCullFace( GL_FRONT );
-	}
-
-	if ( currententity->flags & RF_TRANSLUCENT )
-	{
-		qglDisable (GL_BLEND);
-	}
-
-	if (currententity->flags & RF_DEPTHHACK)
-		qglDepthRange (gldepthmin, gldepthmax);
-
-#if 1
-	if (gl_shadows->value && !(currententity->flags & (RF_TRANSLUCENT | RF_WEAPONMODEL)))
-	{
-		qglPushMatrix ();
-		R_RotateForEntity (e);
-		qglDisable (GL_TEXTURE_2D);
-		qglEnable (GL_BLEND);
-		qglColor4f (0,0,0,0.5);
-		GL_DrawAliasShadow (paliashdr, currententity->frame );
-		qglEnable (GL_TEXTURE_2D);
-		qglDisable (GL_BLEND);
-		qglPopMatrix ();
-	}
-#endif
-	qglColor4f (1,1,1,1);
+	if (e->flags & RF_DEPTHHACK)
+		qglDepthRange(gldepthmin, gldepthmax);
 }
-
-

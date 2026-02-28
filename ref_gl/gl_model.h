@@ -122,6 +122,10 @@ typedef struct msurface_s
 	byte		styles[MAXLIGHTMAPS];
 	float		cached_light[MAXLIGHTMAPS];	// values currently used in lightmap
 	byte		*samples;		// [numstyles*surfsize]
+
+	// GL 4.5 VBO range in the world VBO (set by GL_BuildWorldVBO)
+	int			vbo_first_vertex;
+	int			vbo_vertex_count;
 } msurface_t;
 
 typedef struct mnode_s
@@ -237,6 +241,11 @@ typedef struct model_s
 
 	// for alias models and skins
 	image_t		*skins[MAX_MD2SKINS];
+
+	// GL 4.5 alias model GPU resources (set at load time by GL_BuildAliasVBOs)
+	GLuint		alias_uv_vbo;		// static per-index UV data
+	GLuint		alias_ibo;			// flat GL_TRIANGLES index buffer
+	int			alias_num_indices;	// total index count
 
 	int			extradatasize;
 	void		*extradata;

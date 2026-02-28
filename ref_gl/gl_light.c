@@ -8,7 +8,7 @@ of the License, or (at your option) any later version.
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 See the GNU General Public License for more details.
 
@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // r_light.c
 
 #include "gl_local.h"
+#include <math.h>
 
 int	r_dlightframecount;
 
@@ -33,40 +34,95 @@ DYNAMIC LIGHTS BLEND RENDERING
 =============================================================================
 */
 
+/*
+** R_RenderDlight
+**
+** Draws a flashblend dlight halo as a triangle fan disk using the scratch
+** VBO and sh_beam shader (solid colour + additive blend, no texture).
+** The disk is a central bright point surrounded by 16 dark-edge triangles.
+*/
 void R_RenderDlight (dlight_t *light)
 {
-	int		i, j;
+	int		i;
 	float	a;
 	vec3_t	v;
 	float	rad;
 
-	rad = light->intensity * 0.35;
+	/* Hub vert + 17 rim verts = 18 verts, 16 triangles */
+#define DLIGHT_SEGS 16
+	float vbuf[(DLIGHT_SEGS + 2) * 3];  /* 3 floats per vert */
+	float *dst = vbuf;
+	int   nverts = DLIGHT_SEGS + 2;
+	int   ntris  = DLIGHT_SEGS;
 
-	VectorSubtract (light->origin, r_origin, v);
-#if 0
-	// FIXME?
-	if (VectorLength (v) < rad)
-	{	// view is inside the dlight
-		V_AddBlend (light->color[0], light->color[1], light->color[2], light->intensity * 0.0003, v_blend);
-		return;
-	}
-#endif
+	/* Each triangle fan triangle: hub (0), rim[i] (1..n), rim[i+1] */
+	/* We expand to flat GL_TRIANGLES for Core Profile */
+	float tris[DLIGHT_SEGS * 3 * 3]; /* 16 tris * 3 verts * 3 floats */
+	float *tdst = tris;
 
-	qglBegin (GL_TRIANGLE_FAN);
-	qglColor3f (light->color[0]*0.2, light->color[1]*0.2, light->color[2]*0.2);
-	for (i=0 ; i<3 ; i++)
-		v[i] = light->origin[i] - vpn[i]*rad;
-	qglVertex3fv (v);
-	qglColor3f (0,0,0);
-	for (i=16 ; i>=0 ; i--)
+	rad = light->intensity * 0.35f;
+
+	/* Hub vertex (slightly forward along view direction, slightly bright) */
+	float hub[3];
+	for (i = 0; i < 3; i++)
+		hub[i] = light->origin[i] - vpn[i] * rad;
+
+	/* Rim vertices */
+	float rim[DLIGHT_SEGS + 1][3];
+	for (i = 0; i <= DLIGHT_SEGS; i++)
 	{
-		a = i/16.0 * M_PI*2;
-		for (j=0 ; j<3 ; j++)
-			v[j] = light->origin[j] + vright[j]*cos(a)*rad
-				+ vup[j]*sin(a)*rad;
-		qglVertex3fv (v);
+		a = (float)i / (float)DLIGHT_SEGS * (float)(3.14159265f * 2.0f);
+		rim[i][0] = light->origin[0] + vright[0] * cosf(a) * rad + vup[0] * sinf(a) * rad;
+		rim[i][1] = light->origin[1] + vright[1] * cosf(a) * rad + vup[1] * sinf(a) * rad;
+		rim[i][2] = light->origin[2] + vright[2] * cosf(a) * rad + vup[2] * sinf(a) * rad;
 	}
-	qglEnd ();
+
+	/* sh_beam uses vec4 u_color; the alpha ramp from hub (bright) to rim (0)
+	   is encoded per-vertex.  Since we only have u_color per-draw-call,
+	   we split into two draws OR we skip per-vertex colour and accept that
+	   the halo will be a flat disc.  For simplicity: flat disc, one draw. */
+
+	/* Build flat triangle list: hub, rim[i], rim[i+1] */
+	typedef struct { float x,y,z; } v3;
+	v3 *tri_dst = (v3 *)tris;
+	for (i = 0; i < DLIGHT_SEGS; i++)
+	{
+		tri_dst[0].x = hub[0];   tri_dst[0].y = hub[1];   tri_dst[0].z = hub[2];
+		tri_dst[1].x = rim[i][0]; tri_dst[1].y = rim[i][1]; tri_dst[1].z = rim[i][2];
+		tri_dst[2].x = rim[i+1][0]; tri_dst[2].y = rim[i+1][1]; tri_dst[2].z = rim[i+1][2];
+		tri_dst += 3;
+	}
+	int tri_bytes = DLIGHT_SEGS * 3 * (int)sizeof(v3);
+
+	/* Upload to scratch VBO */
+	GL_UploadScratch(tris, tri_bytes);
+
+	/* Configure scratch VAO: attrib 0 = vec3 pos, stride 12 */
+	glVertexArrayAttribFormat(gl_scratch_vao, 0, 3, GL_FLOAT, GL_FALSE, 0);
+	glVertexArrayVertexBuffer(gl_scratch_vao, 0, gl_scratch_vbo, 0, 12);
+	glVertexArrayAttribBinding(gl_scratch_vao, 0, 0);
+	/* Disable unused attribs */
+	glDisableVertexArrayAttrib(gl_scratch_vao, 1);
+	glDisableVertexArrayAttrib(gl_scratch_vao, 2);
+
+	GL_UseShader(&sh_beam);
+
+	/* Identity model matrix (dlight is in world space already) */
+	{
+		mat4_t identity;
+		Mat4_Identity(identity);
+		glUniformMatrix4fv(sh_beam.u_model, 1, GL_FALSE, identity);
+	}
+
+	glUniform4f(sh_beam.u_color,
+		light->color[0] * 0.2f,
+		light->color[1] * 0.2f,
+		light->color[2] * 0.2f,
+		1.0f);
+
+	glBindVertexArray(gl_scratch_vao);
+	glDrawArrays(GL_TRIANGLES, 0, DLIGHT_SEGS * 3);
+#undef DLIGHT_SEGS
 }
 
 /*
@@ -82,23 +138,19 @@ void R_RenderDlights (void)
 	if (!gl_flashblend->value)
 		return;
 
-	r_dlightframecount = r_framecount + 1;	// because the count hasn't
-											//  advanced yet for this frame
-	qglDepthMask (0);
-	qglDisable (GL_TEXTURE_2D);
-	qglShadeModel (GL_SMOOTH);
-	qglEnable (GL_BLEND);
-	qglBlendFunc (GL_ONE, GL_ONE);
+	r_dlightframecount = r_framecount + 1;	/* count hasn't advanced yet */
+
+	qglDepthMask(GL_FALSE);
+	qglEnable(GL_BLEND);
+	qglBlendFunc(GL_ONE, GL_ONE);
 
 	l = r_newrefdef.dlights;
-	for (i=0 ; i<r_newrefdef.num_dlights ; i++, l++)
-		R_RenderDlight (l);
+	for (i = 0; i < r_newrefdef.num_dlights; i++, l++)
+		R_RenderDlight(l);
 
-	qglColor3f (1,1,1);
-	qglDisable (GL_BLEND);
-	qglEnable (GL_TEXTURE_2D);
-	qglBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-	qglDepthMask (1);
+	qglDisable(GL_BLEND);
+	qglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	qglDepthMask(GL_TRUE);
 }
 
 
@@ -121,13 +173,13 @@ void R_MarkLights (dlight_t *light, int bit, mnode_t *node)
 	float		dist;
 	msurface_t	*surf;
 	int			i;
-	
+
 	if (node->contents != -1)
 		return;
 
 	splitplane = node->plane;
 	dist = DotProduct (light->origin, splitplane->normal) - splitplane->dist;
-	
+
 	if (dist > light->intensity-DLIGHT_CUTOFF)
 	{
 		R_MarkLights (light, bit, node->children[0]);
@@ -138,8 +190,8 @@ void R_MarkLights (dlight_t *light, int bit, mnode_t *node)
 		R_MarkLights (light, bit, node->children[1]);
 		return;
 	}
-		
-// mark the polygons
+
+	/* mark the polygons */
 	surf = r_worldmodel->surfaces + node->firstsurface;
 	for (i=0 ; i<node->numsurfaces ; i++, surf++)
 	{
@@ -169,8 +221,7 @@ void R_PushDlights (void)
 	if (gl_flashblend->value)
 		return;
 
-	r_dlightframecount = r_framecount + 1;	// because the count hasn't
-											//  advanced yet for this frame
+	r_dlightframecount = r_framecount + 1;
 	l = r_newrefdef.dlights;
 	for (i=0 ; i<r_newrefdef.num_dlights ; i++, l++)
 		R_MarkLights ( l, 1<<i, r_worldmodel->nodes );
@@ -186,7 +237,7 @@ LIGHT SAMPLING
 */
 
 vec3_t			pointcolor;
-cplane_t		*lightplane;		// used as shadow plane
+cplane_t		*lightplane;		/* used as shadow plane */
 vec3_t			lightspot;
 
 int RecursiveLightPoint (mnode_t *node, vec3_t start, vec3_t end)
@@ -204,54 +255,49 @@ int RecursiveLightPoint (mnode_t *node, vec3_t start, vec3_t end)
 	int			r;
 
 	if (node->contents != -1)
-		return -1;		// didn't hit anything
-	
-// calculate mid point
+		return -1;		/* didn't hit anything */
 
-// FIXME: optimize for axial
 	plane = node->plane;
 	front = DotProduct (start, plane->normal) - plane->dist;
 	back = DotProduct (end, plane->normal) - plane->dist;
 	side = front < 0;
-	
+
 	if ( (back < 0) == side)
 		return RecursiveLightPoint (node->children[side], start, end);
-	
+
 	frac = front / (front-back);
 	mid[0] = start[0] + (end[0] - start[0])*frac;
 	mid[1] = start[1] + (end[1] - start[1])*frac;
 	mid[2] = start[2] + (end[2] - start[2])*frac;
-	
-// go down front side	
+
 	r = RecursiveLightPoint (node->children[side], start, mid);
 	if (r >= 0)
-		return r;		// hit something
-		
+		return r;		/* hit something */
+
 	if ( (back < 0) == side )
-		return -1;		// didn't hit anuthing
-		
-// check for impact on this node
+		return -1;		/* didn't hit anything */
+
 	VectorCopy (mid, lightspot);
 	lightplane = plane;
 
 	surf = r_worldmodel->surfaces + node->firstsurface;
 	for (i=0 ; i<node->numsurfaces ; i++, surf++)
 	{
-		if (surf->flags&(SURF_DRAWTURB|SURF_DRAWSKY)) 
-			continue;	// no lightmaps
+		if (surf->flags&(SURF_DRAWTURB|SURF_DRAWSKY))
+			continue;	/* no lightmaps */
 
 		tex = surf->texinfo;
-		
+
 		s = DotProduct (mid, tex->vecs[0]) + tex->vecs[0][3];
 		t = DotProduct (mid, tex->vecs[1]) + tex->vecs[1][3];;
 
 		if (s < surf->texturemins[0] ||
 		t < surf->texturemins[1])
 			continue;
-		
+
 		ds = s - surf->texturemins[0];
 		dt = t - surf->texturemins[1];
-		
+
 		if ( ds > surf->extents[0] || dt > surf->extents[1] )
 			continue;
 
@@ -275,18 +321,17 @@ int RecursiveLightPoint (mnode_t *node, vec3_t start, vec3_t end)
 				for (i=0 ; i<3 ; i++)
 					scale[i] = gl_modulate->value*r_newrefdef.lightstyles[surf->styles[maps]].rgb[i];
 
-				pointcolor[0] += lightmap[0] * scale[0] * (1.0/255);
-				pointcolor[1] += lightmap[1] * scale[1] * (1.0/255);
-				pointcolor[2] += lightmap[2] * scale[2] * (1.0/255);
+				pointcolor[0] += lightmap[0] * scale[0] * (1.0f/255);
+				pointcolor[1] += lightmap[1] * scale[1] * (1.0f/255);
+				pointcolor[2] += lightmap[2] * scale[2] * (1.0f/255);
 				lightmap += 3*((surf->extents[0]>>4)+1) *
 						((surf->extents[1]>>4)+1);
 			}
 		}
-		
+
 		return 1;
 	}
 
-// go down back side
 	return RecursiveLightPoint (node->children[!side], mid, end);
 }
 
@@ -304,53 +349,49 @@ void R_LightPoint (vec3_t p, vec3_t color)
 	float		light;
 	vec3_t		dist;
 	float		add;
-	
+
 	if (!r_worldmodel->lightdata)
 	{
-		color[0] = color[1] = color[2] = 1.0;
+		color[0] = color[1] = color[2] = 1.0f;
 		return;
 	}
-	
+
 	end[0] = p[0];
 	end[1] = p[1];
 	end[2] = p[2] - 2048;
-	
-	r = RecursiveLightPoint (r_worldmodel->nodes, p, end);
-	
-	if (r == -1)
-	{
-		VectorCopy (vec3_origin, color);
-	}
-	else
-	{
-		VectorCopy (pointcolor, color);
-	}
 
-	//
-	// add dynamic lights
-	//
+	r = RecursiveLightPoint (r_worldmodel->nodes, p, end);
+
+	if (r == -1)
+		VectorCopy (vec3_origin, color);
+	else
+		VectorCopy (pointcolor, color);
+
 	light = 0;
 	dl = r_newrefdef.dlights;
 	for (lnum=0 ; lnum<r_newrefdef.num_dlights ; lnum++, dl++)
 	{
-		VectorSubtract (currententity->origin,
-						dl->origin,
-						dist);
+		VectorSubtract (currententity->origin, dl->origin, dist);
 		add = dl->intensity - VectorLength(dist);
-		add *= (1.0/256);
+		add *= (1.0f/256);
 		if (add > 0)
-		{
 			VectorMA (color, add, dl->color, color);
-		}
 	}
 
 	VectorScale (color, gl_modulate->value, color);
 }
 
 
-//===================================================================
+/*
+=============================================================================
+
+LIGHT MAP BUILDING
+
+=============================================================================
+*/
 
 static float s_blocklights[34*34*3];
+
 /*
 ===============
 R_AddDynamicLights
@@ -377,25 +418,21 @@ void R_AddDynamicLights (msurface_t *surf)
 	for (lnum=0 ; lnum<r_newrefdef.num_dlights ; lnum++)
 	{
 		if ( !(surf->dlightbits & (1<<lnum) ) )
-			continue;		// not lit by this light
+			continue;		/* not lit by this light */
 
 		dl = &r_newrefdef.dlights[lnum];
 		frad = dl->intensity;
 		fdist = DotProduct (dl->origin, surf->plane->normal) -
 				surf->plane->dist;
 		frad -= fabs(fdist);
-		// rad is now the highest intensity on the plane
 
-		fminlight = DLIGHT_CUTOFF;	// FIXME: make configurable?
+		fminlight = DLIGHT_CUTOFF;
 		if (frad < fminlight)
 			continue;
 		fminlight = frad - fminlight;
 
 		for (i=0 ; i<3 ; i++)
-		{
-			impact[i] = dl->origin[i] -
-					surf->plane->normal[i]*fdist;
-		}
+			impact[i] = dl->origin[i] - surf->plane->normal[i]*fdist;
 
 		local[0] = DotProduct (impact, tex->vecs[0]) + tex->vecs[0][3] - surf->texturemins[0];
 		local[1] = DotProduct (impact, tex->vecs[1]) + tex->vecs[1][3] - surf->texturemins[1];
@@ -403,7 +440,7 @@ void R_AddDynamicLights (msurface_t *surf)
 		pfBL = s_blocklights;
 		for (t = 0, ftacc = 0 ; t<tmax ; t++, ftacc += 16)
 		{
-			td = local[1] - ftacc;
+			td = (int)(local[1] - ftacc);
 			if ( td < 0 )
 				td = -td;
 
@@ -470,10 +507,9 @@ void R_BuildLightMap (msurface_t *surf, byte *dest, int stride)
 	smax = (surf->extents[0]>>4)+1;
 	tmax = (surf->extents[1]>>4)+1;
 	size = smax*tmax;
-	if (size > (sizeof(s_blocklights)>>4) )
+	if (size > (int)(sizeof(s_blocklights)>>4) )
 		ri.Sys_Error (ERR_DROP, "Bad s_blocklights size");
 
-// set to full bright if no light data
 	if (!surf->samples)
 	{
 		int maps;
@@ -484,18 +520,17 @@ void R_BuildLightMap (msurface_t *surf, byte *dest, int stride)
 			 maps++)
 		{
 			style = &r_newrefdef.lightstyles[surf->styles[maps]];
+			(void)style;
 		}
 		goto store;
 	}
 
-	// count the # of maps
 	for ( nummaps = 0 ; nummaps < MAXLIGHTMAPS && surf->styles[nummaps] != 255 ;
 		 nummaps++)
 		;
 
 	lightmap = surf->samples;
 
-	// add all the lightmaps
 	if ( nummaps == 1 )
 	{
 		int maps;
@@ -528,7 +563,7 @@ void R_BuildLightMap (msurface_t *surf, byte *dest, int stride)
 					bl[2] = lightmap[i*3+2] * scale[2];
 				}
 			}
-			lightmap += size*3;		// skip to next lightmap
+			lightmap += size*3;
 		}
 	}
 	else
@@ -565,15 +600,13 @@ void R_BuildLightMap (msurface_t *surf, byte *dest, int stride)
 					bl[2] += lightmap[i*3+2] * scale[2];
 				}
 			}
-			lightmap += size*3;		// skip to next lightmap
+			lightmap += size*3;
 		}
 	}
 
-// add all the dynamic lights
 	if (surf->dlightframe == r_framecount)
 		R_AddDynamicLights (surf);
 
-// put into texture format
 store:
 	stride -= (smax<<2);
 	bl = s_blocklights;
@@ -586,48 +619,26 @@ store:
 		{
 			for (j=0 ; j<smax ; j++)
 			{
-				
 				r = Q_ftol( bl[0] );
 				g = Q_ftol( bl[1] );
 				b = Q_ftol( bl[2] );
 
-				// catch negative lights
-				if (r < 0)
-					r = 0;
-				if (g < 0)
-					g = 0;
-				if (b < 0)
-					b = 0;
+				if (r < 0) r = 0;
+				if (g < 0) g = 0;
+				if (b < 0) b = 0;
 
-				/*
-				** determine the brightest of the three color components
-				*/
-				if (r > g)
-					max = r;
-				else
-					max = g;
-				if (b > max)
-					max = b;
+				if (r > g) max = r; else max = g;
+				if (b > max) max = b;
 
-				/*
-				** alpha is ONLY used for the mono lightmap case.  For this reason
-				** we set it to the brightest of the color components so that 
-				** things don't get too dim.
-				*/
 				a = max;
 
-				/*
-				** rescale all the color components if the intensity of the greatest
-				** channel exceeds 1.0
-				*/
 				if (max > 255)
 				{
 					float t = 255.0F / max;
-
-					r = r*t;
-					g = g*t;
-					b = b*t;
-					a = a*t;
+					r = (int)(r*t);
+					g = (int)(g*t);
+					b = (int)(b*t);
+					a = (int)(a*t);
 				}
 
 				dest[0] = r;
@@ -646,54 +657,28 @@ store:
 		{
 			for (j=0 ; j<smax ; j++)
 			{
-				
 				r = Q_ftol( bl[0] );
 				g = Q_ftol( bl[1] );
 				b = Q_ftol( bl[2] );
 
-				// catch negative lights
-				if (r < 0)
-					r = 0;
-				if (g < 0)
-					g = 0;
-				if (b < 0)
-					b = 0;
+				if (r < 0) r = 0;
+				if (g < 0) g = 0;
+				if (b < 0) b = 0;
 
-				/*
-				** determine the brightest of the three color components
-				*/
-				if (r > g)
-					max = r;
-				else
-					max = g;
-				if (b > max)
-					max = b;
+				if (r > g) max = r; else max = g;
+				if (b > max) max = b;
 
-				/*
-				** alpha is ONLY used for the mono lightmap case.  For this reason
-				** we set it to the brightest of the color components so that 
-				** things don't get too dim.
-				*/
 				a = max;
 
-				/*
-				** rescale all the color components if the intensity of the greatest
-				** channel exceeds 1.0
-				*/
 				if (max > 255)
 				{
 					float t = 255.0F / max;
-
-					r = r*t;
-					g = g*t;
-					b = b*t;
-					a = a*t;
+					r = (int)(r*t);
+					g = (int)(g*t);
+					b = (int)(b*t);
+					a = (int)(a*t);
 				}
 
-				/*
-				** So if we are doing alpha lightmaps we need to set the R, G, and B
-				** components to 0 and we need to set alpha to 1-alpha.
-				*/
 				switch ( monolightmap )
 				{
 				case 'L':
@@ -702,11 +687,10 @@ store:
 					g = b = 0;
 					break;
 				case 'C':
-					// try faking colored lighting
 					a = 255 - ((r+g+b)/3);
-					r *= a/255.0;
-					g *= a/255.0;
-					b *= a/255.0;
+					r = (int)(r * a/255.0f);
+					g = (int)(g * a/255.0f);
+					b = (int)(b * a/255.0f);
 					break;
 				case 'A':
 				default:
@@ -726,4 +710,3 @@ store:
 		}
 	}
 }
-

@@ -31,96 +31,20 @@ cvar_t		*intensity;
 
 unsigned	d_8to24table[256];
 
-qboolean GL_Upload8 (byte *data, int width, int height,  qboolean mipmap, qboolean is_sky );
-qboolean GL_Upload32 (unsigned *data, int width, int height,  qboolean mipmap);
+static GLuint scrap_texture_id;		// properly-allocated GL 4.5 scrap atlas texture
+
+qboolean GL_Upload8 (GLuint texnum, byte *data, int width, int height,  qboolean mipmap, qboolean is_sky );
+qboolean GL_Upload32 (GLuint texnum, unsigned *data, int width, int height,  qboolean mipmap);
 
 
-int		gl_solid_format = 3;
-int		gl_alpha_format = 4;
+int		gl_solid_format = GL_RGB;
+int		gl_alpha_format = GL_RGBA;
 
-int		gl_tex_solid_format = 3;
-int		gl_tex_alpha_format = 4;
+int		gl_tex_solid_format = GL_RGB;
+int		gl_tex_alpha_format = GL_RGBA;
 
-int		gl_filter_min = GL_LINEAR_MIPMAP_NEAREST;
-int		gl_filter_max = GL_LINEAR;
-
-void GL_SetTexturePalette( unsigned palette[256] )
-{
-	int i;
-	unsigned char temptable[768];
-
-	for ( i = 0; i < 256; i++ )
-	{
-		temptable[i*3+0] = ( palette[i] >> 0 ) & 0xff;
-		temptable[i*3+1] = ( palette[i] >> 8 ) & 0xff;
-		temptable[i*3+2] = ( palette[i] >> 16 ) & 0xff;
-	}
-
-	if ( qglColorTableEXT && gl_ext_palettedtexture->value )
-	{
-		qglColorTableEXT( GL_SHARED_TEXTURE_PALETTE_EXT,
-						   GL_RGB,
-						   256,
-						   GL_RGB,
-						   GL_UNSIGNED_BYTE,
-						   temptable );
-	}
-}
-
-void GL_EnableMultitexture( qboolean enable )
-{
-	if ( !qglSelectTextureSGIS )
-		return;
-
-	if ( enable )
-	{
-		GL_SelectTexture( GL_TEXTURE1_SGIS );
-		qglEnable( GL_TEXTURE_2D );
-		GL_TexEnv( GL_REPLACE );
-	}
-	else
-	{
-		GL_SelectTexture( GL_TEXTURE1_SGIS );
-		qglDisable( GL_TEXTURE_2D );
-		GL_TexEnv( GL_REPLACE );
-	}
-	GL_SelectTexture( GL_TEXTURE0_SGIS );
-	GL_TexEnv( GL_REPLACE );
-}
-
-void GL_SelectTexture( GLenum texture )
-{
-	int tmu;
-
-	if ( !qglSelectTextureSGIS )
-		return;
-
-	if ( texture == GL_TEXTURE0_SGIS )
-		tmu = 0;
-	else
-		tmu = 1;
-
-	if ( tmu == gl_state.currenttmu )
-		return;
-
-	gl_state.currenttmu = tmu;
-
-	if ( tmu == 0 )
-		qglSelectTextureSGIS( GL_TEXTURE0_SGIS );
-	else
-		qglSelectTextureSGIS( GL_TEXTURE1_SGIS );
-}
-
-void GL_TexEnv( GLenum mode )
-{
-	static int lastmodes[2] = { -1, -1 };
-
-	if ( mode != lastmodes[gl_state.currenttmu] )
-	{
-		qglTexEnvf( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, mode );
-		lastmodes[gl_state.currenttmu] = mode;
-	}
-}
+int		gl_filter_min = GL_NEAREST_MIPMAP_NEAREST;
+int		gl_filter_max = GL_NEAREST;
 
 void GL_Bind (int texnum)
 {
@@ -132,22 +56,6 @@ void GL_Bind (int texnum)
 		return;
 	gl_state.currenttextures[gl_state.currenttmu] = texnum;
 	qglBindTexture (GL_TEXTURE_2D, texnum);
-}
-
-void GL_MBind( GLenum target, int texnum )
-{
-	GL_SelectTexture( target );
-	if ( target == GL_TEXTURE0_SGIS )
-	{
-		if ( gl_state.currenttextures[0] == texnum )
-			return;
-	}
-	else
-	{
-		if ( gl_state.currenttextures[1] == texnum )
-			return;
-	}
-	GL_Bind( texnum );
 }
 
 typedef struct
@@ -174,7 +82,7 @@ typedef struct
 } gltmode_t;
 
 gltmode_t gl_alpha_modes[] = {
-	{"default", 4},
+	{"default", GL_RGBA},
 	{"GL_RGBA", GL_RGBA},
 	{"GL_RGBA8", GL_RGBA8},
 	{"GL_RGB5_A1", GL_RGB5_A1},
@@ -185,7 +93,7 @@ gltmode_t gl_alpha_modes[] = {
 #define NUM_GL_ALPHA_MODES (sizeof(gl_alpha_modes) / sizeof (gltmode_t))
 
 gltmode_t gl_solid_modes[] = {
-	{"default", 3},
+	{"default", GL_RGB},
 	{"GL_RGB", GL_RGB},
 	{"GL_RGB8", GL_RGB8},
 	{"GL_RGB5", GL_RGB5},
@@ -228,9 +136,8 @@ void GL_TextureMode( char *string )
 	{
 		if (glt->type != it_pic && glt->type != it_sky )
 		{
-			GL_Bind (glt->texnum);
-			qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter_min);
-			qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter_max);
+			glTextureParameteri((GLuint)glt->texnum, GL_TEXTURE_MIN_FILTER, gl_filter_min);
+			glTextureParameteri((GLuint)glt->texnum, GL_TEXTURE_MAG_FILTER, gl_filter_max);
 		}
 	}
 }
@@ -293,11 +200,6 @@ void	GL_ImageList_f (void)
 	int		i;
 	image_t	*image;
 	int		texels;
-	const char *palstrings[2] =
-	{
-		"RGB",
-		"PAL"
-	};
 
 	ri.Con_Printf (PRINT_ALL, "------------------\n");
 	texels = 0;
@@ -326,8 +228,8 @@ void	GL_ImageList_f (void)
 			break;
 		}
 
-		ri.Con_Printf (PRINT_ALL,  " %3i %3i %s: %s\n",
-			image->upload_width, image->upload_height, palstrings[image->paletted], image->name);
+		ri.Con_Printf (PRINT_ALL,  " %3i %3i RGB: %s\n",
+			image->upload_width, image->upload_height, image->name);
 	}
 	ri.Con_Printf (PRINT_ALL, "Total texel count (not counting mipmaps): %i\n", texels);
 }
@@ -398,9 +300,33 @@ int	scrap_uploads;
 
 void Scrap_Upload (void)
 {
+	unsigned	trans[BLOCK_WIDTH*BLOCK_HEIGHT];
+	int			i, s;
+
 	scrap_uploads++;
-	GL_Bind(TEXNUM_SCRAPS);
-	GL_Upload8 (scrap_texels[0], BLOCK_WIDTH, BLOCK_HEIGHT, false, false );
+
+	// ensure the scrap texture object exists with immutable storage
+	if (!scrap_texture_id)
+	{
+		glCreateTextures(GL_TEXTURE_2D, 1, &scrap_texture_id);
+		glTextureStorage2D(scrap_texture_id, 1, GL_RGBA8, BLOCK_WIDTH, BLOCK_HEIGHT);
+		glTextureParameteri(scrap_texture_id, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTextureParameteri(scrap_texture_id, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTextureParameteri(scrap_texture_id, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTextureParameteri(scrap_texture_id, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	}
+
+	// convert 8-bit palette indices to RGBA
+	s = BLOCK_WIDTH * BLOCK_HEIGHT;
+	for (i = 0; i < s; i++)
+	{
+		int p = scrap_texels[0][i];
+		trans[i] = d_8to24table[p];
+		if (p == 255)
+			((byte *)&trans[i])[3] = 0;	// transparent
+	}
+
+	glTextureSubImage2D(scrap_texture_id, 0, 0, 0, BLOCK_WIDTH, BLOCK_HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, trans);
 	scrap_dirty = false;
 }
 
@@ -930,40 +856,16 @@ GL_Upload32
 Returns has_alpha
 ===============
 */
-void GL_BuildPalettedTexture( unsigned char *paletted_texture, unsigned char *scaled, int scaled_width, int scaled_height )
-{
-	int i;
-
-	for ( i = 0; i < scaled_width * scaled_height; i++ )
-	{
-		unsigned int r, g, b, c;
-
-		r = ( scaled[0] >> 3 ) & 31;
-		g = ( scaled[1] >> 2 ) & 63;
-		b = ( scaled[2] >> 3 ) & 31;
-
-		c = r | ( g << 5 ) | ( b << 11 );
-
-		paletted_texture[i] = gl_state.d_16to8table[c];
-
-		scaled += 4;
-	}
-}
-
 int		upload_width, upload_height;
-qboolean uploaded_paletted;
 
-qboolean GL_Upload32 (unsigned *data, int width, int height,  qboolean mipmap)
+qboolean GL_Upload32 (GLuint texnum, unsigned *data, int width, int height,  qboolean mipmap)
 {
 	int			samples;
 	unsigned	scaled[256*256];
-	unsigned char paletted_texture[256*256];
 	int			scaled_width, scaled_height;
-	int			i, c;
+	int			i, c, numMips;
 	byte		*scan;
-	int comp;
-
-	uploaded_paletted = false;
+	qboolean	use_scaled;
 
 	for (scaled_width = 1 ; scaled_width < width ; scaled_width<<=1)
 		;
@@ -1011,129 +913,48 @@ qboolean GL_Upload32 (unsigned *data, int width, int height,  qboolean mipmap)
 		}
 	}
 
-	if (samples == gl_solid_format)
-	    comp = gl_tex_solid_format;
-	else if (samples == gl_alpha_format)
-	    comp = gl_tex_alpha_format;
-	else {
-	    ri.Con_Printf (PRINT_ALL,
-			   "Unknown number of texture components %i\n",
-			   samples);
-	    comp = samples;
-	}
-
-#if 0
-	if (mipmap)
-		gluBuild2DMipmaps (GL_TEXTURE_2D, samples, width, height, GL_RGBA, GL_UNSIGNED_BYTE, trans);
-	else if (scaled_width == width && scaled_height == height)
-		qglTexImage2D (GL_TEXTURE_2D, 0, comp, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, trans);
-	else
-	{
-		gluScaleImage (GL_RGBA, width, height, GL_UNSIGNED_BYTE, trans,
-			scaled_width, scaled_height, GL_UNSIGNED_BYTE, scaled);
-		qglTexImage2D (GL_TEXTURE_2D, 0, comp, scaled_width, scaled_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, scaled);
-	}
-#else
-
+	// prepare pixel data in 'scaled' buffer (or use 'data' directly)
 	if (scaled_width == width && scaled_height == height)
 	{
-		if (!mipmap)
+		if (mipmap)
 		{
-			if ( qglColorTableEXT && gl_ext_palettedtexture->value && samples == gl_solid_format )
-			{
-				uploaded_paletted = true;
-				GL_BuildPalettedTexture( paletted_texture, ( unsigned char * ) data, scaled_width, scaled_height );
-				qglTexImage2D( GL_TEXTURE_2D,
-							  0,
-							  GL_COLOR_INDEX8_EXT,
-							  scaled_width,
-							  scaled_height,
-							  0,
-							  GL_COLOR_INDEX,
-							  GL_UNSIGNED_BYTE,
-							  paletted_texture );
-			}
-			else
-			{
-				qglTexImage2D (GL_TEXTURE_2D, 0, comp, scaled_width, scaled_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-			}
-			goto done;
+			memcpy (scaled, data, width*height*4);
+			GL_LightScaleTexture (scaled, scaled_width, scaled_height, false);
+			use_scaled = true;
 		}
-		memcpy (scaled, data, width*height*4);
+		else
+		{
+			// no resize and no mipmap: use raw data, skip gamma (original behaviour)
+			use_scaled = false;
+		}
 	}
 	else
+	{
 		GL_ResampleTexture (data, width, height, scaled, scaled_width, scaled_height);
-
-	GL_LightScaleTexture (scaled, scaled_width, scaled_height, !mipmap );
-
-	if ( qglColorTableEXT && gl_ext_palettedtexture->value && ( samples == gl_solid_format ) )
-	{
-		uploaded_paletted = true;
-		GL_BuildPalettedTexture( paletted_texture, ( unsigned char * ) scaled, scaled_width, scaled_height );
-		qglTexImage2D( GL_TEXTURE_2D,
-					  0,
-					  GL_COLOR_INDEX8_EXT,
-					  scaled_width,
-					  scaled_height,
-					  0,
-					  GL_COLOR_INDEX,
-					  GL_UNSIGNED_BYTE,
-					  paletted_texture );
-	}
-	else
-	{
-		qglTexImage2D( GL_TEXTURE_2D, 0, comp, scaled_width, scaled_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, scaled );
+		GL_LightScaleTexture (scaled, scaled_width, scaled_height, !mipmap);
+		use_scaled = true;
 	}
 
+	// compute mip level count
+	numMips = 1;
 	if (mipmap)
 	{
-		int		miplevel;
-
-		miplevel = 0;
-		while (scaled_width > 1 || scaled_height > 1)
-		{
-			GL_MipMap ((byte *)scaled, scaled_width, scaled_height);
-			scaled_width >>= 1;
-			scaled_height >>= 1;
-			if (scaled_width < 1)
-				scaled_width = 1;
-			if (scaled_height < 1)
-				scaled_height = 1;
-			miplevel++;
-			if ( qglColorTableEXT && gl_ext_palettedtexture->value && samples == gl_solid_format )
-			{
-				uploaded_paletted = true;
-				GL_BuildPalettedTexture( paletted_texture, ( unsigned char * ) scaled, scaled_width, scaled_height );
-				qglTexImage2D( GL_TEXTURE_2D,
-							  miplevel,
-							  GL_COLOR_INDEX8_EXT,
-							  scaled_width,
-							  scaled_height,
-							  0,
-							  GL_COLOR_INDEX,
-							  GL_UNSIGNED_BYTE,
-							  paletted_texture );
-			}
-			else
-			{
-				qglTexImage2D (GL_TEXTURE_2D, miplevel, comp, scaled_width, scaled_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, scaled);
-			}
-		}
+		int temp = scaled_width > scaled_height ? scaled_width : scaled_height;
+		while (temp > 1) { temp >>= 1; numMips++; }
 	}
-done: ;
-#endif
 
+	// allocate immutable texture storage and upload base level
+	glTextureStorage2D(texnum, numMips, GL_RGBA8, scaled_width, scaled_height);
+	glTextureSubImage2D(texnum, 0, 0, 0, scaled_width, scaled_height,
+	                    GL_RGBA, GL_UNSIGNED_BYTE, use_scaled ? (void *)scaled : (void *)data);
 
+	// generate all mip levels at once via hardware
 	if (mipmap)
-	{
-		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter_min);
-		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter_max);
-	}
-	else
-	{
-		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter_max);
-		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter_max);
-	}
+		glGenerateTextureMipmap(texnum);
+
+	// set filter parameters
+	glTextureParameteri(texnum, GL_TEXTURE_MIN_FILTER, mipmap ? gl_filter_min : gl_filter_max);
+	glTextureParameteri(texnum, GL_TEXTURE_MAG_FILTER, gl_filter_max);
 
 	return (samples == gl_alpha_format);
 }
@@ -1162,7 +983,7 @@ static qboolean IsPowerOf2( int value )
 }
 */
 
-qboolean GL_Upload8 (byte *data, int width, int height,  qboolean mipmap, qboolean is_sky )
+qboolean GL_Upload8 (GLuint texnum, byte *data, int width, int height,  qboolean mipmap, qboolean is_sky )
 {
 	unsigned	trans[512*256];
 	int			i, s;
@@ -1173,53 +994,33 @@ qboolean GL_Upload8 (byte *data, int width, int height,  qboolean mipmap, qboole
 	if (s > sizeof(trans)/4)
 		ri.Sys_Error (ERR_DROP, "GL_Upload8: too large");
 
-	if ( qglColorTableEXT && 
-		 gl_ext_palettedtexture->value && 
-		 is_sky )
+	for (i=0 ; i<s ; i++)
 	{
-		qglTexImage2D( GL_TEXTURE_2D,
-					  0,
-					  GL_COLOR_INDEX8_EXT,
-					  width,
-					  height,
-					  0,
-					  GL_COLOR_INDEX,
-					  GL_UNSIGNED_BYTE,
-					  data );
+		p = data[i];
+		trans[i] = d_8to24table[p];
 
-		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter_max);
-		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter_max);
-	}
-	else
-	{
-		for (i=0 ; i<s ; i++)
-		{
-			p = data[i];
-			trans[i] = d_8to24table[p];
-
-			if (p == 255)
-			{	// transparent, so scan around for another color
-				// to avoid alpha fringes
-				// FIXME: do a full flood fill so mips work...
-				if (i > width && data[i-width] != 255)
-					p = data[i-width];
-				else if (i < s-width && data[i+width] != 255)
-					p = data[i+width];
-				else if (i > 0 && data[i-1] != 255)
-					p = data[i-1];
-				else if (i < s-1 && data[i+1] != 255)
-					p = data[i+1];
-				else
-					p = 0;
-				// copy rgb components
-				((byte *)&trans[i])[0] = ((byte *)&d_8to24table[p])[0];
-				((byte *)&trans[i])[1] = ((byte *)&d_8to24table[p])[1];
-				((byte *)&trans[i])[2] = ((byte *)&d_8to24table[p])[2];
-			}
+		if (p == 255)
+		{	// transparent, so scan around for another color
+			// to avoid alpha fringes
+			// FIXME: do a full flood fill so mips work...
+			if (i > width && data[i-width] != 255)
+				p = data[i-width];
+			else if (i < s-width && data[i+width] != 255)
+				p = data[i+width];
+			else if (i > 0 && data[i-1] != 255)
+				p = data[i-1];
+			else if (i < s-1 && data[i+1] != 255)
+				p = data[i+1];
+			else
+				p = 0;
+			// copy rgb components
+			((byte *)&trans[i])[0] = ((byte *)&d_8to24table[p])[0];
+			((byte *)&trans[i])[1] = ((byte *)&d_8to24table[p])[1];
+			((byte *)&trans[i])[2] = ((byte *)&d_8to24table[p])[2];
 		}
-
-		return GL_Upload32 (trans, width, height, mipmap);
 	}
+
+	return GL_Upload32 (texnum, trans, width, height, mipmap);
 }
 
 
@@ -1274,12 +1075,23 @@ image_t *GL_LoadPic (char *name, byte *pic, int width, int height, imagetype_t t
 			goto nonscrap;
 		scrap_dirty = true;
 
+		// ensure the scrap texture object exists so texnum is valid immediately
+		if (!scrap_texture_id)
+		{
+			glCreateTextures(GL_TEXTURE_2D, 1, &scrap_texture_id);
+			glTextureStorage2D(scrap_texture_id, 1, GL_RGBA8, BLOCK_WIDTH, BLOCK_HEIGHT);
+			glTextureParameteri(scrap_texture_id, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTextureParameteri(scrap_texture_id, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTextureParameteri(scrap_texture_id, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTextureParameteri(scrap_texture_id, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		}
+
 		// copy the texels into the scrap block
 		k = 0;
 		for (i=0 ; i<image->height ; i++)
 			for (j=0 ; j<image->width ; j++, k++)
 				scrap_texels[texnum][(y+i)*BLOCK_WIDTH + x + j] = pic[k];
-		image->texnum = TEXNUM_SCRAPS + texnum;
+		image->texnum = (int)scrap_texture_id;
 		image->scrap = true;
 		image->has_alpha = true;
 		image->sl = (x+0.01)/(float)BLOCK_WIDTH;
@@ -1291,15 +1103,18 @@ image_t *GL_LoadPic (char *name, byte *pic, int width, int height, imagetype_t t
 	{
 nonscrap:
 		image->scrap = false;
-		image->texnum = TEXNUM_IMAGES + (image - gltextures);
-		GL_Bind(image->texnum);
+		// allocate a proper GL texture object name (GL 4.5 DSA)
+		{
+			GLuint newTexnum;
+			glCreateTextures(GL_TEXTURE_2D, 1, &newTexnum);
+			image->texnum = (int)newTexnum;
+		}
 		if (bits == 8)
-			image->has_alpha = GL_Upload8 (pic, width, height, (image->type != it_pic && image->type != it_sky), image->type == it_sky );
+			image->has_alpha = GL_Upload8 ((GLuint)image->texnum, pic, width, height, (image->type != it_pic && image->type != it_sky), image->type == it_sky );
 		else
-			image->has_alpha = GL_Upload32 ((unsigned *)pic, width, height, (image->type != it_pic && image->type != it_sky) );
+			image->has_alpha = GL_Upload32 ((GLuint)image->texnum, (unsigned *)pic, width, height, (image->type != it_pic && image->type != it_sky) );
 		image->upload_width = upload_width;		// after power of 2 and scales
 		image->upload_height = upload_height;
-		image->paletted = uploaded_paletted;
 		image->sl = 0;
 		image->sh = 1;
 		image->tl = 0;
@@ -1509,18 +1324,6 @@ void	GL_InitImages (void)
 
 	Draw_GetPalette ();
 
-	if ( qglColorTableEXT )
-	{
-		ri.FS_LoadFile( "pics/16to8.dat", &gl_state.d_16to8table );
-		if ( !gl_state.d_16to8table )
-			ri.Sys_Error( ERR_FATAL, "Couldn't load pics/16to8.pcx");
-	}
-
-	if ( gl_config.renderer & ( GL_RENDERER_VOODOO | GL_RENDERER_VOODOO2 ) )
-	{
-		g = 1.0F;
-	}
-
 	for ( i = 0; i < 256; i++ )
 	{
 		if ( g == 1 )
@@ -1563,9 +1366,16 @@ void	GL_ShutdownImages (void)
 	{
 		if (!image->registration_sequence)
 			continue;		// free image_t slot
-		// free it
-		qglDeleteTextures (1, &image->texnum);
+		// free it (scrap images share scrap_texture_id; glDeleteTextures ignores already-deleted names)
+		qglDeleteTextures (1, (GLuint*)&image->texnum);
 		memset (image, 0, sizeof(*image));
+	}
+
+	// delete the scrap atlas texture and reset so it can be recreated on re-init
+	if (scrap_texture_id)
+	{
+		glDeleteTextures(1, &scrap_texture_id);
+		scrap_texture_id = 0;
 	}
 }
 
