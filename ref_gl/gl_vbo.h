@@ -60,6 +60,9 @@ void GL_Shutdown2DRingBuffer(void);
    Call GL_Flush2D() before binding a new texture if ring is nonempty. */
 draw2d_vert_t *GL_Reserve2D(int nverts);
 void GL_Flush2D(void);
+/* Reset cached 2D texture state so the next draw call rebinds unconditionally.
+   Call after the 3D pass to prevent stale texture unit 0 bleeding into HUD. */
+void GL_Invalidate2DBatch(void);
 
 /* -- Scratch VBO for dynamic geometry (alias models, sky, particles, beams) -- */
 extern GLuint gl_scratch_vbo;

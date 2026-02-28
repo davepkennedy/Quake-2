@@ -51,6 +51,20 @@ static float	s_cur_has_tex = -1.0f;
    ================================================================ */
 
 /*
+** GL_Invalidate2DBatch
+**
+** Clears the cached 2D texture/state so the next Set2D call unconditionally
+** rebinds.  Must be called after any 3D rendering pass that may have rebound
+** texture unit 0, so that the first HUD draw of the new frame re-establishes
+** the correct texture.
+*/
+void GL_Invalidate2DBatch(void)
+{
+	s_cur_texnum  = -1;
+	s_cur_has_tex = -1.0f;
+}
+
+/*
 ** Set2D
 **
 ** Flush pending vertices, then bind a new texture and set u_has_texture.

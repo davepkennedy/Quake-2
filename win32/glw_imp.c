@@ -647,8 +647,11 @@ void GLimp_EndFrame (void)
 		ri.Con_Printf( PRINT_ALL, "GLimp_EndFrame: GL error 0x%x\n", err );
 	}
 
-	/* Flush any pending 2D geometry before presenting the frame */
+	/* Flush any pending 2D geometry before presenting the frame, then
+	   invalidate the cached texture state so the next frame's HUD always
+	   rebinds — prevents 3D-pass textures bleeding into 2D elements. */
 	GL_Flush2D();
+	GL_Invalidate2DBatch();
 
 	if ( stricmp( gl_drawbuffer->string, "GL_BACK" ) == 0 )
 	{

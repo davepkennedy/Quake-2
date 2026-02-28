@@ -332,10 +332,13 @@ void R_DrawAlphaSurfaces (void)
 	glBindVertexArray (gl_world_vao);
 	glEnable (GL_BLEND);
 	glDepthMask (GL_FALSE);
+	glDisable (GL_CULL_FACE);   /* water/glass visible from both sides */
 
 	for (s = r_alpha_surfaces; s; s = s->texturechain)
 		GL_RenderAlphaSurface (s);
 
+	if (gl_cull->value)
+		glEnable (GL_CULL_FACE);
 	glDepthMask (GL_TRUE);
 	glDisable (GL_BLEND);
 
@@ -539,21 +542,27 @@ void R_RecursiveWorldNode (mnode_t *node)
 	{
 		if (surf->visframe != r_framecount)
 			continue;
-		if ((surf->flags & SURF_PLANEBACK) != sidebit)
-			continue;
 
 		if (surf->texinfo->flags & SURF_SKY)
 		{
+			/* Sky is one-sided — respect the sidebit */
+			if ((surf->flags & SURF_PLANEBACK) != sidebit)
+				continue;
 			R_AddSkySurface (surf);
 		}
 		else if ((surf->texinfo->flags & (SURF_TRANS33|SURF_TRANS66)) ||
 		         (surf->flags & SURF_DRAWTURB))
 		{
+			/* Transparent/warp surfaces are visible from both sides —
+			   skip the sidebit test so back-facing glass/windows render. */
 			surf->texturechain = r_alpha_surfaces;
 			r_alpha_surfaces = surf;
 		}
 		else
 		{
+			/* Opaque geometry: only draw from the correct side */
+			if ((surf->flags & SURF_PLANEBACK) != sidebit)
+				continue;
 			GL_RenderSurface (surf);
 		}
 	}

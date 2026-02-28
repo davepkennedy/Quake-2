@@ -57,7 +57,7 @@ void GL_BuildWorldVBO(model_t *mod)
     /* First pass: count required vertices */
     for (i = 0; i < mod->numsurfaces; i++) {
         surf = &mod->surfaces[i];
-        for (poly = surf->polys; poly; poly = poly->chain) {
+        for (poly = surf->polys; poly; poly = poly->next) {
             int nverts = poly->numverts;
             if (nverts >= 3) {
                 /* triangle fan: (nverts-2) triangles, each 3 verts */
@@ -90,7 +90,7 @@ void GL_BuildWorldVBO(model_t *mod)
 
         surf = &mod->surfaces[i];
 
-        for (poly = surf->polys; poly; poly = poly->chain) {
+        for (poly = surf->polys; poly; poly = poly->next) {
             int   nverts = poly->numverts;
             int   fan;
 
