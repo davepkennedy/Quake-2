@@ -8,7 +8,7 @@ of the License, or (at your option) any later version.
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 See the GNU General Public License for more details.
 
@@ -19,7 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "g_local.h"
-
+#include <vector>
 
 void	Svcmd_Test_f (void)
 {
@@ -30,7 +30,7 @@ void	Svcmd_Test_f (void)
 ==============================================================================
 
 PACKET FILTERING
- 
+
 
 You can add or remove addresses from the filter list with:
 
@@ -63,10 +63,7 @@ typedef struct
 	unsigned	compare;
 } ipfilter_t;
 
-#define	MAX_IPFILTERS	1024
-
-ipfilter_t	ipfilters[MAX_IPFILTERS];
-int			numipfilters;
+static std::vector<ipfilter_t> ipfilters;
 
 /*
 =================
@@ -79,39 +76,42 @@ static qboolean StringToFilter (char *s, ipfilter_t *f)
 	int		i, j;
 	byte	b[4];
 	byte	m[4];
-	
+
 	for (i=0 ; i<4 ; i++)
 	{
 		b[i] = 0;
 		m[i] = 0;
 	}
-	
-	for (i=0 ; i<4 ; i++)
+
+	i = 0;
+	while (*s)
 	{
 		if (*s < '0' || *s > '9')
 		{
-			gi.cprintf(NULL, PRINT_HIGH, "Bad filter address: %s\n", s);
+			if (*s == '.')
+			{
+				i++;
+				if (i == 4)
+					break;
+				s++;
+				continue;
+			}
+			gi.cprintf (NULL, PRINT_HIGH, "Bad filter address: %s\n", s);
 			return false;
 		}
-		
+
 		j = 0;
 		while (*s >= '0' && *s <= '9')
-		{
 			num[j++] = *s++;
-		}
 		num[j] = 0;
 		b[i] = atoi(num);
 		if (b[i] != 0)
 			m[i] = 255;
-
-		if (!*s)
-			break;
-		s++;
 	}
-	
+
 	f->mask = *(unsigned *)m;
-	f->compare = *(unsigned *)b;
-	
+	f->compare = *(unsigned *)b & *(unsigned *)m;
+
 	return true;
 }
 
@@ -124,8 +124,8 @@ qboolean SV_FilterPacket (char *from)
 {
 	int		i;
 	unsigned	in;
-	byte m[4];
-	char *p;
+	byte	m[4];
+	char	*p;
 
 	i = 0;
 	p = from;
@@ -139,11 +139,11 @@ qboolean SV_FilterPacket (char *from)
 			break;
 		i++, p++;
 	}
-	
+
 	in = *(unsigned *)m;
 
-	for (i=0 ; i<numipfilters ; i++)
-		if ( (in & ipfilters[i].mask) == ipfilters[i].compare)
+	for (const auto& f : ipfilters)
+		if ( (in & f.mask) == f.compare)
 			return (int)filterban->value;
 
 	return (int)!filterban->value;
@@ -157,28 +157,17 @@ SV_AddIP_f
 */
 void SVCmd_AddIP_f (void)
 {
-	int		i;
-	
+	ipfilter_t f;
+
 	if (gi.argc() < 3) {
 		gi.cprintf(NULL, PRINT_HIGH, "Usage:  addip <ip-mask>\n");
 		return;
 	}
 
-	for (i=0 ; i<numipfilters ; i++)
-		if (ipfilters[i].compare == 0xffffffff)
-			break;		// free spot
-	if (i == numipfilters)
-	{
-		if (numipfilters == MAX_IPFILTERS)
-		{
-			gi.cprintf (NULL, PRINT_HIGH, "IP filter list is full\n");
-			return;
-		}
-		numipfilters++;
-	}
-	
-	if (!StringToFilter (gi.argv(2), &ipfilters[i]))
-		ipfilters[i].compare = 0xffffffff;
+	if (!StringToFilter (gi.argv(2), &f))
+		return;
+
+	ipfilters.push_back(f);
 }
 
 /*
@@ -189,7 +178,6 @@ SV_RemoveIP_f
 void SVCmd_RemoveIP_f (void)
 {
 	ipfilter_t	f;
-	int			i, j;
 
 	if (gi.argc() < 3) {
 		gi.cprintf(NULL, PRINT_HIGH, "Usage:  sv removeip <ip-mask>\n");
@@ -199,16 +187,15 @@ void SVCmd_RemoveIP_f (void)
 	if (!StringToFilter (gi.argv(2), &f))
 		return;
 
-	for (i=0 ; i<numipfilters ; i++)
-		if (ipfilters[i].mask == f.mask
-		&& ipfilters[i].compare == f.compare)
+	for (auto it = ipfilters.begin(); it != ipfilters.end(); ++it)
+	{
+		if (it->mask == f.mask && it->compare == f.compare)
 		{
-			for (j=i+1 ; j<numipfilters ; j++)
-				ipfilters[j-1] = ipfilters[j];
-			numipfilters--;
+			ipfilters.erase(it);
 			gi.cprintf (NULL, PRINT_HIGH, "Removed.\n");
 			return;
 		}
+	}
 	gi.cprintf (NULL, PRINT_HIGH, "Didn't find %s.\n", gi.argv(2));
 }
 
@@ -219,13 +206,12 @@ SV_ListIP_f
 */
 void SVCmd_ListIP_f (void)
 {
-	int		i;
 	byte	b[4];
 
 	gi.cprintf (NULL, PRINT_HIGH, "Filter list:\n");
-	for (i=0 ; i<numipfilters ; i++)
+	for (const auto& f : ipfilters)
 	{
-		*(unsigned *)b = ipfilters[i].compare;
+		*(unsigned *)b = f.compare;
 		gi.cprintf (NULL, PRINT_HIGH, "%3i.%3i.%3i.%3i\n", b[0], b[1], b[2], b[3]);
 	}
 }
@@ -237,10 +223,9 @@ SV_WriteIP_f
 */
 void SVCmd_WriteIP_f (void)
 {
-	FILE	*f;
+	FILE	*fp;
 	char	name[MAX_OSPATH];
 	byte	b[4];
-	int		i;
 	cvar_t	*game;
 
 	game = gi.cvar("game", "", 0);
@@ -252,22 +237,22 @@ void SVCmd_WriteIP_f (void)
 
 	gi.cprintf (NULL, PRINT_HIGH, "Writing %s.\n", name);
 
-	f = fopen (name, "wb");
-	if (!f)
+	fp = fopen (name, "wb");
+	if (!fp)
 	{
 		gi.cprintf (NULL, PRINT_HIGH, "Couldn't open %s\n", name);
 		return;
 	}
-	
-	fprintf(f, "set filterban %d\n", (int)filterban->value);
 
-	for (i=0 ; i<numipfilters ; i++)
+	fprintf(fp, "set filterban %d\n", (int)filterban->value);
+
+	for (const auto& f : ipfilters)
 	{
-		*(unsigned *)b = ipfilters[i].compare;
-		fprintf (f, "sv addip %i.%i.%i.%i\n", b[0], b[1], b[2], b[3]);
+		*(unsigned *)b = f.compare;
+		fprintf (fp, "sv addip %i.%i.%i.%i\n", b[0], b[1], b[2], b[3]);
 	}
-	
-	fclose (f);
+
+	fclose (fp);
 }
 
 /*
